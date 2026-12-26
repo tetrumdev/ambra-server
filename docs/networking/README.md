@@ -4,7 +4,7 @@ Desktop and mobile clients use the same Rust connection manager to join an indep
 
 The server requires the current Ambra API version for remote pairing and device requests. Update the server and clients together. Health checks, discovery, and administration on the server machine are available independently of the device API version.
 
-For server installation, pairing, and output selection, see [shared playback](../cross-device-playback.md) and the [mobile guide](../../mobile/README.md).
+For server installation, pairing, and output selection, see [shared playback](../cross-device-playback.md) and the [mobile guide](https://github.com/tetrumdev/ambra/blob/main/mobile/README.md).
 
 ## Connection selection
 
@@ -22,7 +22,7 @@ The winning transport carries the same HTTP/2 API and audio stream. The connecti
 ## Implementation
 
 - [`crates/ambra-net`](../../crates/ambra-net) contains discovery, pairing, session encryption, transport selection, and reconnect logic.
-- [`crates/ambra-mobile-bridge`](../../crates/ambra-mobile-bridge) exposes the shared Rust implementation to the native mobile module.
+- [`crates/ambra-mobile-bridge`](https://github.com/tetrumdev/ambra/tree/main/crates/ambra-mobile-bridge) exposes the shared Rust implementation to the native mobile module.
 - [`server/src/network.rs`](../../server/src/network.rs) manages server transport listeners. [`server/src/access.rs`](../../server/src/access.rs) handles authorization.
 - [Hotspot traversal](hotspot-traversal.md) explains address selection, socket ownership, and retry changes for mobile hotspots.
 - [Dependency inventory](dependencies.json) lists the recorded Rust dependencies and license metadata.

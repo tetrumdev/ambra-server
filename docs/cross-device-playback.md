@@ -24,7 +24,7 @@ PulseAudio capture, macOS process taps, and Windows WASAPI process capture are i
 Windows requires an optional signed VB-CABLE driver installed and configured only on the server
 to provide a silent virtual output. Missing capture support retains High. Soloist works in normal server builds, including
 release builds, after server setup and pairing; no development build or runtime opt-in is required.
-See [Soloist setup and verification](spotify-soloist.md) for consent, automatic downloads,
+See [Soloist setup and verification](https://github.com/tetrumdev/ambra-spotify/blob/main/docs/spotify-soloist.md) for consent, automatic downloads,
 updates, platform limitations, and tests. Clients contain no Soloist administration.
 
 Opening the app restores local settings, playlists, and playback first. A saved pairing reconnects
@@ -36,7 +36,7 @@ running under the same account on this computer. This connection needs no pairin
 Use **Add a server** for LAN discovery, manual addresses, and server-generated `ambra://pair/`
 links. Approve the code with `ambra approve <code>` on the server machine. Joining, switching,
 and disconnecting preserve device files, playlists, history, and settings.
-See [ownership and migration](local-clients.md).
+See [ownership and migration](https://github.com/tetrumdev/ambra/blob/main/docs/local-clients.md).
 
 ## Spotify Connect
 

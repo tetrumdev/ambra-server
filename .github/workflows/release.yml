@@ -1,0 +1,70 @@
+name: Release
+
+# `v1.2.3` releases the server. The provider API has its own version and needs no release:
+# plugins depend on a commit of this repository.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: macos-latest, target: aarch64-apple-darwin }
+          - { platform: macos-latest, target: x86_64-apple-darwin }
+          - { platform: windows-latest, target: x86_64-pc-windows-msvc, suffix: .exe }
+          - { platform: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { platform: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache-dependency-path: crates/ambra-net/tailcat/go.sum
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: server
+          key: ${{ matrix.target }}
+          cache-on-failure: true
+      - name: Build
+        shell: bash
+        run: |
+          cargo build --manifest-path server/Cargo.toml --locked --release --bin ambra --target ${{ matrix.target }}
+          cp "server/target/${{ matrix.target }}/release/ambra${{ matrix.suffix }}" "ambra-server-${{ matrix.target }}${{ matrix.suffix }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ambra-server-${{ matrix.target }}
+          path: ambra-server-${{ matrix.target }}${{ matrix.suffix }}
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ambra-server-*
+          path: release
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(sed -nE '1,/^version/ s/^version = "(.*)"/\1/p' server/Cargo.toml)
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "server/Cargo.toml says $version, the tag $GITHUB_REF_NAME"; exit 1; }
+          (cd release && sha256sum * > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" release/* --title "Ambra Server $version" --generate-notes

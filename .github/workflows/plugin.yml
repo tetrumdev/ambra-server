@@ -1,0 +1,100 @@
+name: Provider plugin
+
+# Every provider repository calls this: tests on each platform, and on a `v*` tag a signed release
+# that Ambra Server installs. Call it by commit, the same one the plugin's Cargo.toml depends on.
+on:
+  workflow_call:
+    inputs:
+      linux-packages:
+        description: Ubuntu packages its build needs
+        type: string
+        default: ''
+    secrets:
+      PLUGIN_SIGNING_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux' && inputs.linux-packages != ''
+        run: sudo apt-get update && sudo apt-get install -y ${{ inputs.linux-packages }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - run: cargo test --locked --release
+
+  build:
+    if: github.ref_type == 'tag'
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: macos-latest, target: aarch64-apple-darwin }
+          - { platform: macos-latest, target: x86_64-apple-darwin }
+          - { platform: windows-latest, target: x86_64-pc-windows-msvc, suffix: .exe }
+          - { platform: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { platform: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux' && inputs.linux-packages != ''
+        run: sudo apt-get update && sudo apt-get install -y ${{ inputs.linux-packages }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build
+        shell: bash
+        run: |
+          cargo build --locked --release --target ${{ matrix.target }}
+          name=$(python -c 'import json; print(json.load(open("plugin.json"))["executable"])')
+          mkdir built && cp "target/${{ matrix.target }}/release/$name${{ matrix.suffix }}" "built/$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: built/
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: api
+        run: echo "rev=$(grep -oE 'rev = "[0-9a-f]{40}"' Cargo.toml | head -1 | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: tetrumdev/ambra-server
+          ref: ${{ steps.api.outputs.rev }}
+          path: ambra-server
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@v4
+        with:
+          path: built
+      - name: Package, sign and publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PLUGIN_SIGNING_KEY: ${{ secrets.PLUGIN_SIGNING_KEY }}
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("plugin.json"))["version"])')
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "plugin.json says $version, the tag $GITHUB_REF_NAME"; exit 1; }
+          name=$(python3 -c 'import json; print(json.load(open("plugin.json"))["executable"])')
+          for target in built/*; do
+            python3 ambra-server/scripts/package-plugin.py archive . "$(basename "$target")" "$target/$name" release
+          done
+          python3 ambra-server/scripts/package-plugin.py release . release
+          gh release create "$GITHUB_REF_NAME" release/* --title "$GITHUB_REF_NAME" --generate-notes
