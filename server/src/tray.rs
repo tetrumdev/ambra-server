@@ -77,7 +77,7 @@ mod windows {
             if window.is_null() { return Err(std::io::Error::last_os_error()); }
             WINDOW.store(window as usize, Ordering::Release);
             if QUITTING.load(Ordering::Acquire) { DestroyWindow(window); return Ok(()); }
-            let ico = include_bytes!("../../desktop/src-tauri/icons/winIcon.ico");
+            let ico = include_bytes!("../assets/tray.ico");
             let offset = u32::from_le_bytes(ico[18..22].try_into().unwrap()) as usize;
             let length = u32::from_le_bytes(ico[14..18].try_into().unwrap()) as usize;
             let icon = CreateIconFromResourceEx(ico[offset..offset + length].as_ptr(), length as u32, 1, 0x0003_0000, 32, 32, LR_DEFAULTCOLOR);

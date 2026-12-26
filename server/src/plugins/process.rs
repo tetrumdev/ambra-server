@@ -205,7 +205,17 @@ async fn spawn(plugins: &Arc<Plugins>, plugin: &Arc<Plugin>, [config, data, cach
         .kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let mut child = command.spawn().map_err(|error| format!("couldn't start ({}): {error}", executable.display()))?;
+    let mut tries = 0;
+    let mut child = loop {
+        match command.spawn() {
+            // Linux: a process forked while this file was being written still holds it open.
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            spawned => break spawned.map_err(|error| format!("couldn't start ({}): {error}", executable.display()))?,
+        }
+    };
     if let Some(stderr) = child.stderr.take() {
         let plugin = plugin.clone();
         tokio::spawn(async move {
