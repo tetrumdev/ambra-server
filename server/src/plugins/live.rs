@@ -91,6 +91,14 @@ impl Live {
         }
     }
 
+    /// Pauses it even when nothing renders, which also ends an error left by its last stream.
+    pub async fn settle(&self) {
+        self.plugin.rendering.store(false, Ordering::SeqCst);
+        if self.client.live_pause().await.is_ok() && let Ok(status) = self.client.live_status().await {
+            self.plugin.runtime().live = status;
+        }
+    }
+
     pub async fn retry(&self) {
         self.plugin.rendering.store(false, Ordering::SeqCst);
         let _ = self.client.live_retry().await;

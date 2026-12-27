@@ -36,13 +36,15 @@ pub(crate) async fn also_running<P: ambra_provider_api::Provider>(plugins: &Arc<
 pub(crate) struct FakeRenderer {
     pub operation: Mutex<()>,
     enabled: AtomicBool,
+    /// Its last stream ended in an error, until it is paused.
+    failed: AtomicBool,
     active: SyncMutex<Option<(StreamInfo, String)>>,
     preload: SyncMutex<Option<(StreamInfo, String)>>,
 }
 
 impl Default for FakeRenderer {
     fn default() -> Self {
-        Self { operation: Mutex::new(()), enabled: AtomicBool::new(true), active: SyncMutex::default(), preload: SyncMutex::default() }
+        Self { operation: Mutex::new(()), enabled: AtomicBool::new(true), failed: AtomicBool::default(), active: SyncMutex::default(), preload: SyncMutex::default() }
     }
 }
 
@@ -50,6 +52,11 @@ impl FakeRenderer {
     /// Turned on or off, and the server told so.
     pub(crate) async fn enable(&self, core: &crate::session::Core, enabled: bool) {
         self.enabled.store(enabled, Ordering::SeqCst);
+        core.plugins().get(crate::SPOTIFY).unwrap().runtime().live = self.status();
+    }
+
+    pub(crate) fn fail(&self, core: &crate::session::Core) {
+        self.failed.store(true, Ordering::SeqCst);
         core.plugins().get(crate::SPOTIFY).unwrap().runtime().live = self.status();
     }
 
@@ -61,7 +68,7 @@ impl FakeRenderer {
         let enabled = self.enabled.load(Ordering::SeqCst);
         LiveStatus {
             enabled,
-            ready: enabled,
+            ready: enabled && !self.failed.load(Ordering::SeqCst),
             live_quality: serde_json::json!({ "playbackBackend": "soloist", "requestedQuality": "lossless", "sourceFormatVerified": false }),
             ordinary_quality: serde_json::json!({ "playbackBackend": "librespot", "requestedQuality": "high" }),
             rate_changed_stream: None,
@@ -127,6 +134,7 @@ impl ambra_provider_api::Provider for FakeRenderer {
         Ok(())
     }
     async fn live_pause(&self) -> Result<()> {
+        self.failed.store(false, Ordering::SeqCst);
         self.live_stop().await
     }
     async fn live_retry(&self) -> Result<()> {

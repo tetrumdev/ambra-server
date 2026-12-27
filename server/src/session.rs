@@ -83,6 +83,8 @@ struct Transport {
     /// While a provider's own device plays for the session: whose, and whether to resume the saved
     /// song after.
     connected: Option<(ProviderId, bool)>,
+    /// What was loaded before that. Playback comes back with the same renderer.
+    before_connect: Option<Loaded>,
     /// The last moment offered to another device.
     handoff: Option<Arc<Handoff>>,
     playing: bool,
@@ -131,6 +133,8 @@ struct Handoff {
     queue: Arc<Value>,
     playing: bool,
     generation: u64,
+    /// Before the other device starts: that alone can make a live renderer give up.
+    loaded: Option<Loaded>,
 }
 
 impl Handoff {
@@ -614,7 +618,7 @@ impl Core {
         let _operation = self.operation.lock().await;
         let queue = self.queue().await;
         let mut transport = self.transport();
-        let handoff = Handoff { token: crate::server_config::random_hex(16), queue, playing: transport.playing, generation: transport.generation };
+        let handoff = Handoff { token: crate::server_config::random_hex(16), queue, playing: transport.playing, generation: transport.generation, loaded: transport.loaded.clone() };
         let offered = (handoff.token.clone(), handoff.current().cloned());
         transport.handoff = Some(Arc::new(handoff));
         offered
@@ -646,8 +650,9 @@ impl Core {
             self.changed();
             return Ok(());
         }
-        let unchanged = match self.handoff(token) {
-            Some(handoff) => self.handoff_unchanged(&handoff).await,
+        let handoff = self.handoff(token);
+        let unchanged = match &handoff {
+            Some(handoff) => self.handoff_unchanged(handoff).await,
             None => false,
         };
         if !unchanged {
@@ -655,6 +660,7 @@ impl Core {
         }
         let mut transport = self.transport();
         transport.connected = Some((provider, transport.playing));
+        transport.before_connect = handoff.and_then(|handoff| handoff.loaded.clone());
         transport.pause_for_connect();
         transport.pending_seek = None;
         transport.error = None;
@@ -674,6 +680,8 @@ impl Core {
             transport.playing = resume;
             transport.buffering = resume;
             transport.generation += 1;
+            let generation = transport.generation;
+            if let Some(before) = &mut transport.before_connect { before.generation = generation; }
             transport.pending_play = resume.then_some(true);
             transport.error = None;
             drop(transport);
@@ -1929,8 +1937,19 @@ async fn step(core: &Core) -> Result<(), String> {
         // Renderer changes only at a track, seek, resume, or output initialization boundary.
         // A failed live stream retries through the existing session at its saved position.
         // The live stream goes to one output; a synced group plays the ordinary one.
-        let renderer = manager.status();
-        live = !synced && !failed && pinned.unwrap_or_else(|| status["livePcmV1"] == true && renderer.ready);
+        let mut renderer = manager.status();
+        let before = {
+            let mut transport = core.transport();
+            if pinned.is_some() { transport.before_connect = None; }
+            transport.before_connect.clone().filter(|before| before.generation == generation)
+        };
+        if before.as_ref().is_some_and(|before| before.live) && !renderer.ready {
+            // It lost playback to the device that has just given it back; that was no failure.
+            provider!(manager.settle());
+            renderer = manager.status();
+        }
+        let ordinary_before = before.is_some_and(|before| !before.live && before.track_source == canonical_source);
+        live = !synced && !failed && pinned.unwrap_or_else(|| status["livePcmV1"] == true && renderer.ready && !ordinary_before);
         if live && !playing {
             let was_loaded = core.transport().loaded.take().is_some();
             if was_loaded { let _ = remote!(core.endpoints.call(&endpoint, "pause_native_audio", json!({}))); }
@@ -4061,6 +4080,37 @@ mod driver_tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("no fresh live source");
+    }
+
+    #[tokio::test]
+    async fn playback_comes_back_from_a_device_with_the_renderer_it_left_with() {
+        let (h, renderer) = Harness::start_backend(true).await;
+        h.post("/api/session/command", json!({ "action": "output", "output": { "endpointId": "desk", "deviceId": "spk", "endpointName": "Desk", "deviceName": "Speakers" } })).await;
+        h.post("/api/session/queue", json!({ "base": 0, "playTrackId": "a", "queue": { "version": 1, "history": [], "current": item("a"), "upcoming": [], "tracks": [spotify_track("a", "0123456789abcdefghijkl")] } })).await;
+        let playing = |source: &str| json!({ "currentSource": source, "currentTime": 25.0, "duration": 200.0, "isPlaying": true, "buffering": false, "ended": false });
+        let live = latest_live(&h, None).await;
+        h.report(playing(&live)).await;
+
+        // The device starts, and the renderer gives up, before the session is handed over.
+        let (token, _) = h.core.offer_handoff().await;
+        renderer.fail(&h.core);
+        h.core.enter_connect(crate::SPOTIFY, &token).await.unwrap();
+        eventually!("handed over", h.core.transport().loaded.is_none());
+        h.core.leave_connect(crate::SPOTIFY, true).await;
+        latest_live(&h, Some(&live)).await;
+
+        // One that played without the live renderer comes back without it too.
+        renderer.enable(&h.core, false).await;
+        h.post("/api/session/command", json!({ "action": "seek", "positionSeconds": 30.0 })).await;
+        eventually!("ordinary stream", h.core.transport().loaded.as_ref().is_some_and(|loaded| !loaded.live));
+        let ordinary = h.core.transport().loaded.as_ref().unwrap().source.clone();
+        h.report(playing(&ordinary)).await;
+        renderer.enable(&h.core, true).await;
+        let (token, _) = h.core.offer_handoff().await;
+        h.core.enter_connect(crate::SPOTIFY, &token).await.unwrap();
+        eventually!("handed over again", h.core.transport().loaded.is_none());
+        h.core.leave_connect(crate::SPOTIFY, true).await;
+        eventually!("back as it was", h.core.transport().loaded.as_ref().is_some_and(|loaded| !loaded.live));
     }
 
     #[tokio::test]
