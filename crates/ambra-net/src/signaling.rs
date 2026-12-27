@@ -181,6 +181,8 @@ impl Signaling {
         if relays.is_empty() || relays.len() > 5 {
             return Err("Use one to five Nostr relays".into());
         }
+        // A program that also links aws-lc-rs has no default, and the relay client panics without one.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let mut limits = RelayLimits::default();
         limits.messages.max_size = Some(16 * 1024);
         limits.events.max_size = Some(12 * 1024);
@@ -717,6 +719,8 @@ mod tests {
         let b = Signaling::open(Identity::generate().unwrap(), &[url])
             .await
             .unwrap();
+        // Real relays are wss://, which this one isn't.
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
         let mut events = b.notifications();
         b.subscribe().await.unwrap();
         relay.shutdown();
