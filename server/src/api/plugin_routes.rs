@@ -50,15 +50,23 @@ pub(super) async fn forward(
     Ok(response)
 }
 
+/// Encoding takes most of a processor core, and saves nothing on the server's own computer.
+fn wants_flac(peer: Option<std::net::SocketAddr>, headers: &HeaderMap) -> bool {
+    let here = |ip: std::net::IpAddr| ip.is_loopback() || ambra_net::lan::local_addresses(0).iter().any(|own| own.ip() == ip);
+    !peer.is_some_and(|peer| here(peer.ip().to_canonical()))
+        && headers.get(ACCEPT).and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.split(',').any(|mime| mime.trim() == live_pcm::FLAC_MIME))
+}
+
 /// A stream the session reserved with a provider that renders live.
 pub(super) async fn live(
-    State(state): State<AppState>, Extension(caller): Extension<crate::access::Caller>, Path(stream_id): Path<String>, headers: HeaderMap,
+    State(state): State<AppState>, Extension(caller): Extension<crate::access::Caller>, Path(stream_id): Path<String>,
+    peer: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>, headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     if headers.contains_key(RANGE) {
         return Ok((StatusCode::RANGE_NOT_SATISFIABLE, "Live PCM is not byte-seekable; seek through the shared session").into_response());
     }
-    let compressed = headers.get(ACCEPT).and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.split(',').any(|mime| mime.trim() == live_pcm::FLAC_MIME));
+    let compressed = wants_flac(peer.map(|Extension(axum::extract::ConnectInfo(peer))| peer), &headers);
     let live = state.plugins.live_stream(&stream_id).ok_or_else(|| ApiError::not_found("This live stream has ended".into()))?;
     let stream = live.open(&stream_id, caller.client_id.as_deref(), compressed).await?;
     Response::builder()
@@ -72,7 +80,18 @@ pub(super) async fn live(
 
 #[cfg(test)]
 mod tests {
-    use super::destination;
+    use super::{ACCEPT, HeaderMap, destination, live_pcm, wants_flac};
+
+    #[test]
+    fn live_audio_is_compressed_only_for_apps_elsewhere_that_take_it() {
+        let asks = HeaderMap::from_iter([(ACCEPT, format!("{}, {}", live_pcm::FLAC_MIME, live_pcm::MIME).parse().unwrap())]);
+        assert!(wants_flac(Some("203.0.113.20:5000".parse().unwrap()), &asks));
+        assert!(!wants_flac(Some("127.0.0.1:5000".parse().unwrap()), &asks));
+        assert!(!wants_flac(Some("[::ffff:127.0.0.1]:5000".parse().unwrap()), &asks));
+        // The app reaches its own server at any of this computer's addresses.
+        assert!(ambra_net::lan::local_addresses(5000).into_iter().all(|own| !wants_flac(Some(own), &asks)));
+        assert!(!wants_flac(Some("203.0.113.20:5000".parse().unwrap()), &HeaderMap::new()));
+    }
 
     #[test]
     fn provider_routes_keep_their_paths_and_their_side_of_the_access_check() {
