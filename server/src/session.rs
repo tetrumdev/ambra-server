@@ -664,11 +664,13 @@ impl Core {
         Ok(())
     }
 
-    /// Does nothing unless it is this provider's device that plays.
-    pub(crate) async fn leave_connect(&self, provider: ProviderId) {
+    /// Does nothing unless it is this provider's device that plays. `resume` lets the server's own
+    /// song go on if it was playing before; not when the device may still be playing.
+    pub(crate) async fn leave_connect(&self, provider: ProviderId, resume: bool) {
         let _operation = self.operation.lock().await;
         let mut transport = self.transport();
-        if let Some((_, resume)) = transport.connected.take_if(|(owner, _)| *owner == provider) {
+        if let Some((_, was_playing)) = transport.connected.take_if(|(owner, _)| *owner == provider) {
+            let resume = resume && was_playing;
             transport.playing = resume;
             transport.buffering = resume;
             transport.generation += 1;
@@ -3109,15 +3111,23 @@ mod driver_tests {
         assert!(paused_at >= 42.0);
         // Another provider can neither take the session from this one nor end it.
         assert!(core.enter_connect(crate::TIDAL, &token).await.is_err());
-        core.leave_connect(crate::TIDAL).await;
+        core.leave_connect(crate::TIDAL, true).await;
         assert_eq!(view(core, None, QueueDetail::Whole).await.connect_provider, Some(crate::SPOTIFY));
 
-        core.leave_connect(crate::SPOTIFY).await;
+        core.leave_connect(crate::SPOTIFY, true).await;
         let restored = view(core, None, QueueDetail::Whole).await;
         assert!(restored.spotify_connect.is_none());
         assert!(restored.playing);
         assert_eq!(*restored.queue.unwrap().0, before);
         assert!(restored.position_seconds >= paused_at);
+
+        // The plugin went away while its device played on: the two must not play at once.
+        let (token, _) = core.offer_handoff().await;
+        core.enter_connect(crate::SPOTIFY, &token).await.unwrap();
+        core.leave_connect(crate::SPOTIFY, false).await;
+        let restored = view(core, None, QueueDetail::Whole).await;
+        assert!(restored.spotify_connect.is_none() && !restored.playing);
+        assert_eq!(*restored.queue.unwrap().0, before);
     }
 
     impl Harness {

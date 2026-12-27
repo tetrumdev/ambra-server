@@ -318,7 +318,9 @@ async fn connect_enter(State(state): State<HostState>, Json(token): Json<String>
 }
 
 async fn connect_leave(State(state): State<HostState>) -> Result<Json<()>> {
-    session(&state)?.leave_connect(state.1.id()).await;
+    // A plugin on its way out leaves its device playing.
+    let resume = !state.1.runtime().stop.is_cancelled();
+    session(&state)?.leave_connect(state.1.id(), resume).await;
     Ok(Json(()))
 }
 
@@ -387,9 +389,10 @@ async fn supervise(plugins: Arc<Plugins>, plugin: Arc<Plugin>, mut launched: Lau
     plugin.rendering.store(false, std::sync::atomic::Ordering::SeqCst);
     if plugin.manifest.has("connect") {
         plugin.connect.send_replace((Instant::now(), ConnectSnapshot::default()));
-        // Its devices can no longer be controlled from here, so the server's own queue is back.
+        // Its devices can no longer be controlled from here, so the server's own queue is back. One
+        // may still be playing, so that queue waits.
         if let Some(session) = plugins.session.get().and_then(Weak::upgrade) {
-            session.leave_connect(plugin.id()).await;
+            session.leave_connect(plugin.id(), false).await;
         }
     }
     let Some(status) = status else { return };
