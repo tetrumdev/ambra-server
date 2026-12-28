@@ -5,12 +5,20 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # On main, only compiles: a release can reuse libraries cached there, but not what another tag
+  # cached. GitHub drops a cache unused for a week.
+  schedule:
+    - cron: '0 8 * * 1,4'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  test:
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/server.yml
+
   build:
     strategy:
       fail-fast: false
@@ -49,7 +57,7 @@ jobs:
 
   publish:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [test, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write

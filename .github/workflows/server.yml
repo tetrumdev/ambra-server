@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # Releases run these while they build.
+  workflow_call:
 
 permissions:
   contents: read
@@ -44,7 +46,7 @@ jobs:
           AMBRA_DATA_DIR: ${{ runner.temp }}/ambra-server-install/data
           AMBRA_CACHE_DIR: ${{ runner.temp }}/ambra-server-install/cache
         run: |
-          cargo build --manifest-path server/Cargo.toml --locked --release --bin ambra
+          # Built by the tests above.
           Copy-Item server/target/release/ambra.exe downloaded.exe
           ./downloaded.exe install
           if ($LASTEXITCODE) { exit 1 }
