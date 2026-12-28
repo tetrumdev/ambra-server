@@ -22,6 +22,8 @@ mod server_process;
 mod server_config;
 mod session;
 mod service_auth;
+#[cfg(windows)]
+mod setup;
 mod storage;
 mod tray;
 mod update;
@@ -61,6 +63,10 @@ fn return_unused_memory_periodically() {}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(windows)]
+    if std::env::args_os().len() == 1 && setup::double_clicked() {
+        std::process::exit(setup::install_from_explorer().await);
+    }
     match cli::parse(std::env::args().skip(1).collect()) {
         Ok(cli::Command::Start { bind }) => {
             match server_process::start(bind).await {

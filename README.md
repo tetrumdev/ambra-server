@@ -12,7 +12,9 @@ Streaming services are optional. Each one is a separate program, a **provider pl
 
 ## Run it
 
-Get the server for your computer from [Releases](https://github.com/tetrumdev/ambra-server/releases), or build it (Rust and Go 1.27):
+The AMBRA desktop app sets the server up for you: Settings, Connection, **Set up server**.
+
+Without the app, get the server for your computer from [Releases](https://github.com/tetrumdev/ambra-server/releases). On Windows, open the download: it installs itself, starts the server, and adds the `ambra` command to new terminals. Elsewhere, make it executable and put it on your `PATH` as `ambra`. Or build it (Rust and Go 1.27):
 
 ```sh
 cargo build --manifest-path server/Cargo.toml --release   # server/target/release/ambra

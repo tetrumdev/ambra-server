@@ -14,6 +14,7 @@ const HELP: &str = "\
 Ambra server
 
 USAGE:
+    ambra install                                 Windows: add `ambra` to every terminal, and start the server
     ambra start [--bind <address>]                Start the background server and tray icon
     ambra stop                                    Stop the local background server
     ambra restart [--bind <address>]              Stop the background server and start this build
@@ -99,6 +100,8 @@ pub async fn run(arguments: Vec<String>) -> Result<String, String> {
         ["help" | "--help" | "-h"] => Ok(HELP.into()),
         ["status"] => status().await,
         ["update"] => crate::update::run().await,
+        #[cfg(windows)]
+        ["install"] => crate::setup::install().await,
         ["restart", rest @ ..] => {
             let bind = match rest {
                 [] => None,
