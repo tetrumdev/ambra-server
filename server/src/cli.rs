@@ -14,7 +14,7 @@ const HELP: &str = "\
 Ambra server
 
 USAGE:
-    ambra install                                 Windows: add `ambra` to every terminal, and start the server
+    ambra install                                 Windows: add `ambra` to every terminal and start it
     ambra start [--bind <address>]                Start the background server and tray icon
     ambra stop                                    Stop the local background server
     ambra restart [--bind <address>]              Stop the background server and start this build
