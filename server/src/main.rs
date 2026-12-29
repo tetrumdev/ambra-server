@@ -8,6 +8,7 @@ mod discovery;
 mod endpoints;
 mod firewall;
 mod flac_remux;
+mod friends;
 mod impulses;
 mod library_sync;
 mod local_music;

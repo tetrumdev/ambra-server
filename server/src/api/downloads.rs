@@ -947,7 +947,7 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("ambra-downloads-test-{}-{}", std::process::id(), now_seconds()));
         let state = super::super::discover::tests::state(&directory);
         let app = routes()
-            .layer(Extension(crate::access::Caller { client_id: None }))
+            .layer(Extension(crate::access::Caller::default()))
             .with_state(state.clone());
 
         // Asking for work is what makes an app choosable.
@@ -1013,7 +1013,7 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("ambra-downloads-guard-{}-{}", std::process::id(), now_seconds()));
         let state = super::super::discover::tests::state(&directory);
         let app = routes()
-            .layer(Extension(crate::access::Caller { client_id: Some("phone".into()) }))
+            .layer(Extension(crate::access::Caller { client_id: Some("phone".into()), friend: None }))
             .with_state(state);
         let (status, _) = send(&app, request("GET", "/api/downloads/clients/laptop/jobs?ack=", None)).await;
         assert_eq!(status, StatusCode::FORBIDDEN);

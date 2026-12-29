@@ -11,6 +11,7 @@
 //! * any other device must be paired and send its token, as `Authorization: Bearer …` or,
 //!   for media elements that can't set headers, a version-prefixed `access_token`. Paired
 //!   devices on the encrypted transport may also administer the server, except stopping it.
+//!   A friend's device has a token too, but may only listen along (`friends.rs`).
 //!   Unpaired devices may only ask what the server is and ask to pair.
 
 use std::{env, net::SocketAddr, sync::Arc};
@@ -50,8 +51,12 @@ pub fn media_query(token: &str) -> String {
 #[derive(Clone)]
 pub struct MediaAccessToken(pub String);
 
-#[derive(Clone)]
-pub struct Caller { pub client_id: Option<String> }
+#[derive(Clone, Default)]
+pub struct Caller {
+    pub client_id: Option<String>,
+    /// Set for a friend's device, which may do little (`friends.rs`).
+    pub friend: Option<crate::friends::Friend>,
+}
 
 /// Developer switch for clients without the native encrypted transport (Expo Go):
 /// `AMBRA_ALLOW_LAN_HTTP=1` lets devices on private networks pair and use their token over
@@ -205,7 +210,7 @@ pub async fn enforce(State(policy): State<AccessPolicy>, mut request: Request, n
         return (StatusCode::FORBIDDEN, "Only the server machine can do this").into_response();
     }
     // Preflights carry no credentials; CORS answers them, and the real request is checked.
-    if local { request.extensions_mut().insert(Caller { client_id: None }); }
+    if local { request.extensions_mut().insert(Caller::default()); }
     if local || request.method() == Method::OPTIONS || UNVERSIONED_PATHS.iter().any(|prefix| path_matches(&path, prefix)) {
         return next.run(request).await;
     }
@@ -226,11 +231,17 @@ pub async fn enforce(State(policy): State<AccessPolicy>, mut request: Request, n
     }
     let authenticated = token.and_then(|token| {
         policy.network.paired_client_id(&token, remote_peer.as_ref().map(|peer| peer.public_key))
-            .map(|client_id| (token, client_id))
+            .map(|client_id| (client_id, None))
+            .or_else(|| policy.network.friend_for_token(&token, remote_peer.as_ref().map(|peer| peer.public_key))
+                .map(|friend| (friend.client.id.clone(), Some(friend))))
+            .map(|(client_id, friend)| (token, client_id, friend))
     });
-    let Some((token, client_id)) = authenticated else {
+    let Some((token, client_id, friend)) = authenticated else {
         return (StatusCode::UNAUTHORIZED, "Pair this device with the server first").into_response();
     };
+    if friend.is_some() && !crate::friends::may(request.method(), &path, &client_id) {
+        return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({ "error": "Friends can't do this" }))).into_response();
+    }
     if let Some(peer) = &remote_peer {
         let Ok(mut sessions) = policy.network.authenticated_sessions.write() else {
             return (StatusCode::SERVICE_UNAVAILABLE, "Session registry unavailable").into_response();
@@ -245,7 +256,7 @@ pub async fn enforce(State(policy): State<AccessPolicy>, mut request: Request, n
             }
         }
     }
-    request.extensions_mut().insert(Caller { client_id: Some(client_id) });
+    request.extensions_mut().insert(Caller { client_id: Some(client_id), friend });
     // Native bridges authenticate child media requests; never put the device bearer in a manifest,
     // except for plain-HTTP LAN clients, whose players can't add it to segment requests themselves.
     if lan_http { request.extensions_mut().insert(MediaAccessToken(token)); }

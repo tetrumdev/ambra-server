@@ -51,6 +51,10 @@ pub struct ServerConfig {
     pub public_endpoint: Option<SocketAddr>,
     #[serde(default)]
     pub paired_clients: Vec<PairedClient>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub friends: Vec<crate::friends::Friend>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub friend_invites: Vec<crate::friends::Invite>,
 }
 
 fn secure_port() -> u16 {
@@ -75,6 +79,8 @@ impl ServerConfig {
             secure_port: secure_port(),
             public_endpoint: None,
             paired_clients: Vec::new(),
+            friends: Vec::new(),
+            friend_invites: Vec::new(),
         }
     }
 
@@ -198,7 +204,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0_u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 

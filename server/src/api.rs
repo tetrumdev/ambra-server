@@ -252,6 +252,7 @@ pub async fn serve(bind: Option<String>) -> ServerResult<()> {
 
     // One store of shared state and one set of devices, for the routes and the core alike.
     let endpoints = Arc::new(crate::endpoints::Endpoints::default());
+    endpoints.set_network(network.clone());
     let sessions = crate::session::Sessions::open(user_state.clone(), endpoints.clone(), Some(plugins.clone()));
     plugins.attach(&sessions.main().ok_or("The main session is missing")?, public_identity);
     let app = Router::new()
@@ -259,6 +260,7 @@ pub async fn serve(bind: Option<String>) -> ServerResult<()> {
         .merge(crate::network::local_router(network.clone()))
         .merge(crate::endpoints::router(endpoints.clone()))
         .merge(crate::session::router(sessions.clone()))
+        .merge(crate::friends::router(network.clone(), sessions.clone()))
         .route("/api/playback/live/{stream_id}", get(plugin_routes::live).head(|| async { StatusCode::METHOD_NOT_ALLOWED }))
         .merge(crate::impulses::router())
         .merge(crate::remote::router())
@@ -365,6 +367,7 @@ pub async fn serve(bind: Option<String>) -> ServerResult<()> {
                 headers.get(CONTENT_TYPE).and_then(|value| value.to_str().ok()).is_some_and(|value| value.starts_with("application/json"))
             },
         )))
+        .layer(middleware::from_fn_with_state(sessions.clone(), crate::session::friends_media))
         // Outermost, so a foreign page is refused before CORS or provider waits.
         .layer(middleware::from_fn_with_state(
             access,
@@ -378,6 +381,7 @@ pub async fn serve(bind: Option<String>) -> ServerResult<()> {
     tokio::spawn(plugins.clone().maintain());
     downloads::start(state.clone());
     vocal_timing::start(state.clone());
+    tokio::spawn(crate::friends::see_out(network.clone(), sessions.clone()));
 
     let listener = tokio::net::TcpListener::bind(address)
         .await

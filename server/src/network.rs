@@ -42,6 +42,7 @@ struct PendingPairing {
     /// Set once approved; handed to the client on its next poll, then forgotten.
     token: Option<String>,
     denied: bool,
+    friend: bool,
     client_key: Option<ambra_net::PublicKey>,
 }
 
@@ -80,6 +81,13 @@ impl Network {
     }
 
     #[cfg(test)]
+    pub fn for_tests(config_path: PathBuf) -> SharedNetwork {
+        let mut network = Self::new(ServerConfig::load_default_for_tests());
+        Arc::get_mut(&mut network).unwrap().config_path = config_path;
+        network
+    }
+
+    #[cfg(test)]
     pub fn new(config: ServerConfig) -> SharedNetwork {
         Self::with_identity(config, ambra_net::Identity::generate().unwrap())
     }
@@ -113,6 +121,7 @@ impl Network {
                 .paired_clients
                 .iter()
                 .any(|c| c.public_key.as_ref() == Some(key))
+                || config.friends.iter().any(|friend| friend.welcome() && friend.client.public_key.as_ref() == Some(key))
         })
     }
 
@@ -120,6 +129,8 @@ impl Network {
         self.pairing_window
             .read()
             .is_ok_and(|w| w.is_some_and(|until| Instant::now() < until))
+            // An invite's link works until it's used or runs out, wherever it's opened.
+            || self.config.read().is_ok_and(|config| config.friend_invites.iter().any(crate::friends::Invite::open))
     }
 
     fn open_pairing_window(&self) {
@@ -158,7 +169,7 @@ impl Network {
             .then(|| client.id.clone())
     }
 
-    fn update(
+    pub fn update(
         &self,
         change: impl FnOnce(&mut ServerConfig) -> Result<(), String>,
     ) -> Result<ServerConfig, String> {
@@ -172,7 +183,7 @@ impl Network {
         *config = next.clone();
         if let Ok(mut sessions) = self.authenticated_sessions.write() {
             sessions.retain(|id, (_, session)| {
-                let paired = next.paired_clients.iter().any(|client| &client.id == id);
+                let paired = next.paired_clients.iter().chain(next.friends.iter().map(|friend| &friend.client)).any(|client| &client.id == id);
                 if !paired {
                     if let Some(session) = session.upgrade() {
                         session.close();
@@ -186,13 +197,13 @@ impl Network {
     }
 }
 
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
-fn error(status: StatusCode, message: impl Into<String>) -> Response {
+pub fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
@@ -288,6 +299,9 @@ async fn info(State(network): State<SharedNetwork>) -> Json<ServerInfo> {
 struct PairingRequest {
     client_id: String,
     client_name: String,
+    /// The secret of a friend's invite, which lets the device in without approval (`friends.rs`).
+    #[serde(default)]
+    invite: Option<String>,
 }
 
 fn valid_client_field(value: &str, max: usize) -> bool {
@@ -400,7 +414,14 @@ async fn request_pairing(
         }
     };
     let request_id = random_hex(16);
-    let auto_approve = crate::access::lan_pairing_auto_approved(peer.ip());
+    let friend = match &request.invite {
+        Some(secret) if request.client_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') => {
+            match network.accept_invite(secret, &request.client_id, client_key) { Ok((token, _)) => Some(token), Err(response) => return response }
+        }
+        Some(_) => return error(StatusCode::BAD_REQUEST, "This device's ID can't be used"),
+        None => None,
+    };
+    let auto_approve = friend.is_none() && crate::access::lan_pairing_auto_approved(peer.ip());
     pending.insert(
         request_id.clone(),
         PendingPairing {
@@ -409,7 +430,8 @@ async fn request_pairing(
             client_name: request.client_name.trim().to_owned(),
             peer: peer.ip().to_string(),
             requested: Instant::now(),
-            token: None,
+            friend: friend.is_some(),
+            token: friend,
             denied: false,
             client_key,
         },
@@ -447,7 +469,7 @@ async fn pairing_status(
     match pairing.token {
         Some(token) => {
             pending.remove(&request_id);
-            Json(json!({ "status": "approved", "token": token, "server": server_info(&network) }))
+            Json(json!({ "status": "approved", "token": token, "friend": pairing.friend, "server": server_info(&network) }))
                 .into_response()
         }
         None => Json(json!({ "status": "pending" })).into_response(),
@@ -556,6 +578,7 @@ fn grant_device(
             config
                 .paired_clients
                 .retain(|existing| existing.id != client.id);
+            config.friends.retain(|friend| friend.client.id != client.id);
             config.paired_clients.push(client);
             Ok(())
         })
@@ -796,14 +819,24 @@ async fn network_status(State(network): State<SharedNetwork>) -> Json<serde_json
 }
 
 async fn pairing_payload(State(network): State<SharedNetwork>) -> Response {
-    let info = server_info(&network);
+    match pairing_link(&network, None) {
+        Ok((link, svg)) => {
+            network.open_pairing_window();
+            Json(json!({ "payload": link, "publicKey": network.identity.public_key(), "svg": svg })).into_response()
+        }
+        Err(response) => response,
+    }
+}
+
+/// The link another device pairs with, and its QR code. An invite's secret goes after the rest.
+pub fn pairing_link(network: &Network, invite: Option<&str>) -> Result<(String, Option<String>), Response> {
+    let info = server_info(network);
     if !info.on_network {
-        return error(
+        return Err(error(
             StatusCode::BAD_REQUEST,
             "Enable LAN sharing before pairing another device",
-        );
+        ));
     }
-    network.open_pairing_window();
     let config = network.config.read().unwrap_or_else(|p| p.into_inner());
     let payload = ambra_net::pairing::PairingPayload {
         version: 1,
@@ -824,6 +857,7 @@ async fn pairing_payload(State(network): State<SharedNetwork>) -> Response {
     };
     match payload.encode() {
         Ok(link) => {
+            let link = invite.map_or_else(|| link.clone(), |secret| format!("{link}?invite={secret}"));
             let svg = qrcode::QrCode::new(link.as_bytes())
                 .map(|code| {
                     code.render::<qrcode::render::svg::Color>()
@@ -831,10 +865,9 @@ async fn pairing_payload(State(network): State<SharedNetwork>) -> Response {
                         .build()
                 })
                 .ok();
-            Json(json!({ "payload": link, "publicKey": payload.public_key, "svg": svg }))
-                .into_response()
+            Ok((link, svg))
         }
-        Err(error) => error_response(error.to_string()),
+        Err(error) => Err(error_response(error.to_string())),
     }
 }
 fn error_response(message: String) -> Response {
@@ -1007,6 +1040,7 @@ mod tests {
         network.pending.lock().await.insert(
             "handle".into(),
             PendingPairing {
+                friend: false,
                 code: "123456".into(),
                 client_id: "client".into(),
                 client_name: "Device".into(),

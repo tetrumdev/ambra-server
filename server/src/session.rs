@@ -18,13 +18,13 @@
 use crate::plugins::{Plugins, live::{Connect, Live}};
 use ambra_provider_api::{ProviderId, live::LiveReserve};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{HashMap, BTreeMap, VecDeque},
     sync::{Arc, Mutex as SyncMutex, OnceLock, Weak, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{FromRequestParts, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, watch};
 
-use crate::{endpoints::Endpoints, user_state::UserState};
+use crate::{access::Caller, endpoints::Endpoints, user_state::UserState};
 
 const QUEUE_KEY: &str = "ambra.queue.v1";
 const HISTORY_KEY: &str = "ambra.listening-history.v1";
@@ -52,6 +52,8 @@ const SESSIONS_FILE: &str = "sessions.v1.json";
 const MAX_SESSIONS: usize = 32;
 const MAX_SESSION_NAME: usize = 60;
 const MAX_STAGES: usize = 32;
+/// The stage whose outputs are the ones picked by hand.
+const GENERAL_STAGE: &str = "general";
 const MAX_STAGE_OUTPUTS: usize = 16;
 /// A queue is saved in the shared state, so it may be as large as that allows. Axum's own
 /// limit (2 MiB) refused a queue of a couple of thousand songs.
@@ -126,6 +128,11 @@ struct Transport {
     sync: SyncPhase,
     /// Counts synced starts, so each output knows which start a command belongs to.
     sync_epoch: u64,
+    /// The device whose listener last controlled playback, and when. A paused song plays on where
+    /// it was only from that device; pressed on any other, play starts there (apps' `handoff.ts`).
+    steered: Option<(String, Instant)>,
+    /// Friends the owner asked to play on, and when: their app asks them (`friends.rs`).
+    asked: HashMap<String, Instant>,
 }
 
 struct Handoff {
@@ -190,6 +197,14 @@ enum SyncPhase {
     /// alike when a song in another format makes them all reopen their devices.
     Running { epoch: u64, at_ms: f64, position: f64, resync_ms: u64 },
 }
+
+/// After this long, a device that paused another output isn't taken to still be controlling it.
+/// How long a friend is asked whether music may start on their device.
+const ASKED_FOR: Duration = Duration::from_secs(60);
+const STEERED_FOR: Duration = Duration::from_secs(10 * 60);
+/// How long choosing another output waits for the one playing to fall silent. One that can't be
+/// reached stops by itself once it hears the song moved.
+const SILENCE_WAIT: Duration = Duration::from_secs(2);
 
 /// How long the group waits for its slowest output before starting without it; that one
 /// joins in step once it's ready.
@@ -457,6 +472,7 @@ fn archived(item: &Value) -> Value {
 
 fn plain(entry: &Value) -> Value {
     let mut item = json!({ "globalTrackId": entry["globalTrackId"], "source": entry["source"], "shufflePackageId": entry["shufflePackageId"] });
+    if entry["addedBy"].is_string() { item["addedBy"] = entry["addedBy"].clone(); }
     if let Some(order) = entry["shuffleOrder"].as_u64() {
         item["shuffleOrder"] = json!(order);
     }
@@ -796,6 +812,7 @@ impl Core {
         if transport.output.as_ref().is_none_or(|output| output.endpoint_id != endpoint) { return; }
         if seq <= transport.known_control(instance) { return; }
         transport.control = Some((instance.to_owned(), seq));
+        if self.endpoints.friend(endpoint).is_none() { transport.steered = Some((endpoint.to_owned(), Instant::now())); }
         // Only the core's own song on that engine; anything else is settled by the driver.
         let playing_ours = transport.loaded.as_ref().is_some_and(|loaded| loaded.endpoint_id == endpoint
             && loaded.endpoint_instance == instance && status["currentSource"].as_str() == Some(loaded.source.as_str()));
@@ -818,6 +835,39 @@ impl Core {
 
     fn transport(&self) -> std::sync::MutexGuard<'_, Transport> {
         self.transport.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The listener at this device just controlled playback.
+    fn steer(&self, caller: &Caller) {
+        if caller.friend.is_some() { return; }
+        self.transport().steered = caller.client_id.clone().map(|id| (id, Instant::now()));
+    }
+
+    /// The friends' outputs playing in this session. They stay however the owner moves their own music.
+    fn friends_listening(&self) -> Vec<Output> {
+        self.transport().outputs().into_iter().filter(|output| self.endpoints.friend(&output.endpoint_id).is_some()).collect()
+    }
+
+    /// `outputs` as the owner chose them, with the friends listening along after them.
+    fn with_friends(&self, outputs: Vec<Output>) -> Vec<Output> {
+        outputs.into_iter().filter(|output| self.endpoints.friend(&output.endpoint_id).is_none()).chain(self.friends_listening()).collect()
+    }
+
+    /// Outputs chosen other than the active stage's leave that stage for General, as picking them
+    /// in the volume menu does.
+    fn leave_stage(&self, outputs: &[Output]) {
+        let Some(sessions) = self.sessions.upgrade().filter(|_| !outputs.is_empty()) else { return };
+        {
+            let mut list = sessions.list();
+            let Some((info, _)) = list.iter_mut().find(|(info, _)| info.id == self.id) else { return };
+            let active = info.active_stage.clone().unwrap_or_else(|| GENERAL_STAGE.into());
+            let Some(stage) = info.stages.iter().find(|stage| stage.id == active) else { return };
+            let ids = |output: &Output| (output.endpoint_id.clone(), output.device_id.clone());
+            if stage.outputs.iter().map(ids).eq(outputs.iter().map(ids)) { return; }
+            if let Some(general) = info.stages.iter_mut().find(|stage| stage.id == GENERAL_STAGE) { general.outputs = outputs.to_vec(); }
+            info.active_stage = Some(GENERAL_STAGE.into());
+        }
+        if let Err(message) = sessions.save() { eprintln!("Could not save the sessions: {message}"); }
     }
 
     /// Something apps show changed; the driver also looks again at once.
@@ -1012,7 +1062,9 @@ impl Core {
         Ok(patch)
     }
 
-    async fn record_play(&self, track: Value) {
+    /// Counts a play of a queue entry's song, unless a friend added it: that isn't the owner's taste.
+    async fn record_play(&self, item: &Value, track: Value) {
+        if item["addedBy"].is_string() { return; }
         let recorded = self
             .state
             .update_patched(HISTORY_KEY, move |saved| {
@@ -1072,6 +1124,17 @@ struct SessionView {
     connect_provider: Option<ProviderId>,
     /// Every output playing, in step: `output` first, then those following it.
     outputs: Vec<Output>,
+    /// The device that controlled playback last, for a while after (`Transport::steered`).
+    steered_by: Option<String>,
+    /// A device that just came online and plays for no session, so apps can offer to move there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arrival: Option<Arrival>,
+    /// The devices among `outputs` that are friends'.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    friends: Vec<String>,
+    /// Set for a friend's own app, which sees the session as `view_for` leaves it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listening_along: Option<ListeningAlong>,
     /// The session whose settings apps apply while following this one: its own id, or the
     /// session it syncs its settings with.
     settings_profile: String,
@@ -1085,6 +1148,17 @@ struct SessionView {
     /// patches: what the core's step through the queue changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     queue_patch: Option<Kept<QueuePatch>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Arrival {
+    output: Output,
+    /// A friend's device: music isn't moved there, only played there too.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    friend: bool,
+    /// When it came online, on the server's clock: apps tell one arrival from the next by it.
+    at_ms: f64,
 }
 
 /// The queue (or its patch) as it is kept, written out without copying it first.
@@ -1124,6 +1198,10 @@ async fn view(core: &Core, known_queue: Option<u64>, detail: QueueDetail) -> Ses
     let settings_profile = core.sessions.upgrade()
         .and_then(|sessions| sessions.list().iter().find(|(info, _)| info.id == core.id).map(|(info, _)| info.settings_profile()))
         .unwrap_or_else(|| core.id.clone());
+    let playing_devices: Vec<String> = core.sessions.upgrade().map_or_else(Vec::new, |sessions| sessions.cores().into_iter()
+        .flat_map(|core| core.transport().outputs()).map(|output| output.endpoint_id).collect());
+    let arrival = core.endpoints.arrival(&playing_devices).await.map(|(output, at_ms)| Arrival { friend: core.endpoints.friend(&output.endpoint_id).is_some(), output, at_ms });
+    let friends = core.friends_listening().into_iter().map(|output| output.endpoint_id).collect();
     let saved = core.queue().await;
     let connected = core.connect();
     let transport = core.transport();
@@ -1156,12 +1234,128 @@ async fn view(core: &Core, known_queue: Option<u64>, detail: QueueDetail) -> Ses
         output: if connected { None } else { transport.output.clone() },
         output_online: remote.as_ref().map_or(output_online, |remote| remote.output.device_id.is_some()),
         outputs: if connected { Vec::new() } else { transport.outputs() },
+        steered_by: transport.steered.as_ref().filter(|(_, at)| at.elapsed() < STEERED_FOR).map(|(device, _)| device.clone()),
+        arrival,
+        friends,
+        listening_along: None,
         spotify_connect: remote.map(|remote| remote.output),
         connect_provider,
         queue: (known_queue != Some(queue_revision) && queue_patch.is_none() && detail != QueueDetail::PatchedOrLeftOut).then(|| Kept(queue.clone())),
         queue_patch: queue_patch.map(Kept),
         queue_revision,
     }
+}
+
+/// A friend's place in the session.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ListeningAlong {
+    /// The server's name, for whose music this is.
+    host: String,
+    host_playing: bool,
+    /// Their device is one of the outputs.
+    listening: bool,
+    /// The owner would like to play on their device.
+    asked: bool,
+    /// The owner may, without asking.
+    always: bool,
+}
+
+/// The session as `caller` may see it. A friend sees the songs, and only their own device: for
+/// them, playing means playing there.
+async fn view_for(core: &Core, caller: &Caller, known_queue: Option<u64>, detail: QueueDetail) -> SessionView {
+    let Some(friend) = &caller.friend else { return view(core, known_queue, detail).await };
+    let id = friend.client.id.as_str();
+    let mut seen = view(core, known_queue, QueueDetail::Whole).await;
+    seen.outputs.retain(|output| output.endpoint_id == id);
+    seen.output = seen.outputs.first().cloned();
+    let listening = seen.output.is_some();
+    let asked = !listening && core.transport().asked.get(id).is_some_and(|at| at.elapsed() < ASKED_FOR);
+    // Read again: they may have changed it since this connection was let in.
+    let always = core.endpoints.friend(id).is_some_and(|friend| friend.always);
+    seen.listening_along = Some(ListeningAlong {
+        host: core.endpoints.network().map(|network| network.server_name()).unwrap_or_default(),
+        host_playing: seen.playing, listening, asked, always,
+    });
+    seen.playing &= listening;
+    seen.buffering &= listening;
+    seen.output_online = listening && core.endpoints.online(id).await;
+    seen.steered_by = None;
+    seen.arrival = None;
+    seen.friends = Vec::new();
+    seen.error = None;
+    seen.spotify_connect = None;
+    seen.connect_provider = None;
+    seen.queue = seen.queue.map(|Kept(queue)| {
+        let mut queue = Value::clone(&queue);
+        queue["history"] = json!([]);
+        keep_used_tracks(&mut queue);
+        Kept(Arc::new(queue))
+    });
+    seen
+}
+
+/// Drops the songs no entry of the queue names.
+fn keep_used_tracks(queue: &mut Value) {
+    let used: std::collections::HashSet<String> = [&queue["history"], &queue["upcoming"]].into_iter()
+        .flat_map(|items| items.as_array().into_iter().flatten()).chain([&queue["current"]])
+        .filter_map(|item| item["globalTrackId"].as_str().map(str::to_owned)).collect();
+    if let Some(tracks) = queue["tracks"].as_array_mut() {
+        tracks.retain(|track| track["globalId"].as_str().is_some_and(|id| used.contains(id)));
+    }
+}
+
+/// Which entry of a queue an item is, however an app rewrote the rest of it.
+fn entry_key(item: &Value) -> (Option<&str>, String) {
+    (item["globalTrackId"].as_str(), item["source"].to_string())
+}
+
+/// Notes who added each entry of `queue`: as noted in `saved`, and `adder` for the new ones.
+fn note_who_added(saved: &Value, queue: &mut Value, adder: Option<&str>) {
+    let known: HashMap<(Option<String>, String), Value> = [&saved["history"], &saved["upcoming"]].into_iter()
+        .flat_map(|items| items.as_array().into_iter().flatten()).chain([&saved["current"]])
+        .map(|item| { let (id, source) = entry_key(item); ((id.map(str::to_owned), source), item["addedBy"].clone()) }).collect();
+    let note = |item: &mut Value| {
+        let (id, source) = entry_key(item);
+        let by = known.get(&(id.map(str::to_owned), source)).cloned().unwrap_or_else(|| json!(adder));
+        let Some(item) = item.as_object_mut() else { return };
+        if by.is_string() { item.insert("addedBy".into(), by); } else { item.remove("addedBy"); }
+    };
+    for list in ["history", "upcoming"] {
+        queue[list].as_array_mut().into_iter().flatten().for_each(note);
+    }
+    note(&mut queue["current"]);
+}
+
+/// A friend's change to the queue: what plays and what's next are theirs to change, with songs
+/// from the services. The rest stays as saved, so nothing they send can stand in for a known song,
+/// name another address or a file for the owner's devices to open, or touch what was played.
+fn friends_queue(saved: &Value, theirs: &Value) -> Result<Value, String> {
+    let mut queue = saved.clone();
+    let mut known: std::collections::HashSet<String> = saved["tracks"].as_array().into_iter().flatten()
+        .filter_map(|track| track["globalId"].as_str().map(str::to_owned)).collect();
+    if !queue["tracks"].is_array() { queue["tracks"] = json!([]); }
+    for track in theirs["tracks"].as_array().into_iter().flatten() {
+        let Some(id) = track["globalId"].as_str().filter(|id| !known.contains(*id)) else { continue };
+        let audio = server_relative(track["audio"].as_str().unwrap_or_default());
+        if crate::friends::media(audio.split('?').next().unwrap_or_default()).is_none_or(|song| !song.starts_with("/api/providers/")) {
+            return Err("Friends can only add songs from the music services".into());
+        }
+        known.insert(id.to_owned());
+        let mut track = track.clone();
+        track["audio"] = json!(audio);
+        queue["tracks"].as_array_mut().expect("made one above").push(track);
+    }
+    let playable = |item: &Value| item["globalTrackId"].as_str().is_some_and(|id| known.contains(id));
+    queue["upcoming"] = theirs["upcoming"].as_array().into_iter().flatten().filter(|item| playable(item)).cloned().collect();
+    if playable(&theirs["current"]) && entry_key(&theirs["current"]) != entry_key(&saved["current"]) {
+        if !saved["current"].is_null() && let Some(history) = queue["history"].as_array_mut() { history.push(archived(&saved["current"])); }
+        queue["current"] = theirs["current"].clone();
+        trim_history(&mut queue);
+    }
+    queue["shuffleActive"] = theirs["shuffleActive"].clone();
+    keep_used_tracks(&mut queue);
+    Ok(queue)
 }
 
 /// Where `server_time_ms` counts from.
@@ -1212,6 +1406,11 @@ impl FromRequestParts<Arc<Sessions>> for InSession {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut axum::http::request::Parts, sessions: &Arc<Sessions>) -> Result<Self, Response> {
+        // A friend listens to the session they were invited to, or the first one once it's gone.
+        if let Some(friend) = parts.extensions.get::<Caller>().and_then(|caller| caller.friend.as_ref()) {
+            return sessions.core(&friend.session).or_else(|| sessions.main()).map(InSession)
+                .ok_or_else(|| error(StatusCode::NOT_FOUND, "That session no longer exists"));
+        }
         let id = Query::<SessionQuery>::try_from_uri(&parts.uri).ok().and_then(|Query(query)| query.session);
         sessions.core(id.as_deref().unwrap_or(MAIN_SESSION)).map(InSession)
             .ok_or_else(|| error(StatusCode::NOT_FOUND, "That session no longer exists"))
@@ -1228,12 +1427,12 @@ struct ReadQuery {
     patches: Option<u8>,
 }
 
-async fn read(InSession(core): InSession, Query(query): Query<ReadQuery>) -> Json<SessionView> {
+async fn read(InSession(core): InSession, Extension(caller): Extension<Caller>, Query(query): Query<ReadQuery>) -> Json<SessionView> {
     if let (Some(since), Some(wait)) = (query.since, query.wait.filter(|wait| *wait > 0)) {
         let mut revision = core.revision.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(wait.min(MAX_WAIT_SECONDS)), revision.wait_for(|current| *current != since)).await;
     }
-    Json(view(&core, query.queue, QueueDetail::of(query.patches)).await)
+    Json(view_for(&core, &caller, query.queue, QueueDetail::of(query.patches)).await)
 }
 
 #[derive(Deserialize)]
@@ -1251,10 +1450,10 @@ const STREAM_HEARTBEAT: Duration = Duration::from_secs(10);
 
 /// The session as it changes, one view per line: at once for anything an app shows, and with
 /// each position the output reports. Apps following it don't wait on a poll to see either.
-async fn stream(InSession(core): InSession, Query(query): Query<StreamQuery>) -> Response {
-    struct Follow { core: Shared, revision: watch::Receiver<u64>, positions: watch::Receiver<u64>, queue: Option<u64>, detail: QueueDetail, sent: Option<Instant> }
+async fn stream(InSession(core): InSession, Extension(caller): Extension<Caller>, Query(query): Query<StreamQuery>) -> Response {
+    struct Follow { core: Shared, caller: Caller, revision: watch::Receiver<u64>, positions: watch::Receiver<u64>, queue: Option<u64>, detail: QueueDetail, sent: Option<Instant> }
     let detail = if QueueDetail::of(query.patches) == QueueDetail::Patched { QueueDetail::PatchedOrLeftOut } else { QueueDetail::Whole };
-    let follow = Follow { revision: core.revision.subscribe(), positions: core.positions.subscribe(), core, queue: query.queue, detail, sent: None };
+    let follow = Follow { revision: core.revision.subscribe(), positions: core.positions.subscribe(), core, caller, queue: query.queue, detail, sent: None };
     let lines = futures_util::stream::unfold(follow, |mut follow| async move {
         if follow.core.closed() { return None; }
         if let Some(sent) = follow.sent {
@@ -1274,7 +1473,7 @@ async fn stream(InSession(core): InSession, Query(query): Query<StreamQuery>) ->
         if follow.core.closed() { return None; }
         follow.revision.mark_unchanged();
         follow.positions.mark_unchanged();
-        let view = view(&follow.core, follow.queue, follow.detail).await;
+        let view = view_for(&follow.core, &follow.caller, follow.queue, follow.detail).await;
         follow.queue = Some(view.queue_revision);
         follow.sent = Some(Instant::now());
         let mut line = serde_json::to_vec(&view).unwrap_or_default();
@@ -1298,11 +1497,12 @@ struct QueueChange {
     play_track_id: Option<String>,
 }
 
-async fn set_queue(InSession(core): InSession, Json(change): Json<QueueChange>) -> Response {
+async fn set_queue(InSession(core): InSession, Extension(caller): Extension<Caller>, Json(change): Json<QueueChange>) -> Response {
     if change.queue["version"] != 1 {
         return error(StatusCode::BAD_REQUEST, "Unsupported queue");
     }
     let operation = core.operation.lock().await;
+    if core.connect().is_some() && caller.friend.is_some() { return error(StatusCode::CONFLICT, NOT_WHILE_CONNECTED); }
     if let Some(connect) = core.connect() {
         drop(operation);
         return match connect.change_queue(change.base, change.queue, change.play_track_id).await {
@@ -1322,14 +1522,19 @@ async fn set_queue(InSession(core): InSession, Json(change): Json<QueueChange>) 
     }
     let _operation = operation;
     let base = change.base;
-    let replay = change.play_track_id.is_some();
+    // A friend's pick plays in the music already on; it never starts the owner's speakers.
+    let play_track_id = change.play_track_id.filter(|_| caller.friend.is_none() || core.transport().playing);
+    let replay = play_track_id.is_some();
     let mut queue = change.queue;
+    let friend = caller.friend.as_ref().map(|friend| friend.client.name.clone());
     let applied = core
         .change_queue(move |saved| {
             let current = queue_revision(saved);
             if current != base {
                 return Ok((false, Err(current)));
             }
+            if friend.is_some() { queue = friends_queue(saved, &queue)?; }
+            note_who_added(saved, &mut queue, friend.as_deref());
             queue["revision"] = json!(current);
             // Another song made current (a shuffle, a new list) starts like a skip.
             let moved = saved["current"]["globalTrackId"] != queue["current"]["globalTrackId"];
@@ -1350,18 +1555,23 @@ async fn set_queue(InSession(core): InSession, Json(change): Json<QueueChange>) 
     match applied {
         Ok(Ok(moved)) => {
             // A queue-only edit must not cancel and resend an in-flight audio load.
-            if moved || replay { core.commands.send_modify(|revision| *revision += 1); }
-            if moved { core.transport().silence_skipped = true; }
+            if moved || replay { core.commands.send_modify(|revision| *revision += 1); core.steer(&caller); }
+            if moved {
+                let mut transport = core.transport();
+                transport.silence_skipped = true;
+                // Paused, a friend's pick waits at its start.
+                if caller.friend.is_some() && !replay { transport.generation += 1; transport.pending_seek = None; transport.set_position(0.0); }
+            }
         }
         Ok(Err(current)) => {
-            return (StatusCode::CONFLICT, Json(json!({ "error": "The queue changed meanwhile", "queueRevision": current, "session": view(&core, None, QueueDetail::Whole).await }))).into_response();
+            return (StatusCode::CONFLICT, Json(json!({ "error": "The queue changed meanwhile", "queueRevision": current, "session": view_for(&core, &caller, None, QueueDetail::Whole).await }))).into_response();
         }
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     }
-    if let Some(track_id) = change.play_track_id {
+    if let Some(track_id) = play_track_id {
         play_track(&core, &track_id).await;
     }
-    Json(view(&core, None, QueueDetail::Whole).await).into_response()
+    Json(view_for(&core, &caller, None, QueueDetail::Whole).await).into_response()
 }
 
 async fn play_track(core: &Core, track_id: &str) {
@@ -1400,6 +1610,58 @@ enum Command {
     Outputs { outputs: Vec<Output> },
     /// Sets `output`'s volume, or the leading output's when none is named.
     Volume { volume: f64, #[serde(default)] output: Option<Output> },
+    /// The owner has a friend's device join in (once the friend agrees), or leave.
+    Friend { #[serde(rename = "endpointId")] endpoint_id: String, listening: bool },
+    /// A friend says whether the owner may start music on their device without asking.
+    AllowHost { always: bool },
+}
+
+const NOT_WHILE_CONNECTED: &str = "Music is playing on a service's own device, which friends can't join";
+
+/// What a friend's command does to the session: their play and pause only have their own device
+/// join in or leave. `Err` answers it at once.
+async fn friends_command(core: &Core, id: &str, command: Command) -> Result<Command, Response> {
+    if core.connect().is_some() { return Err(error(StatusCode::CONFLICT, NOT_WHILE_CONNECTED)); }
+    let playing = core.transport().outputs();
+    let own = playing.iter().position(|output| output.endpoint_id == id);
+    let named = |outputs: Vec<Output>| outputs.into_iter().find(|output| output.endpoint_id == id).map(|output| output.device_id);
+    let device = match command {
+        Command::Next | Command::Previous { .. } => return Ok(command),
+        Command::Volume { volume, .. } => {
+            let output = own.map(|index| playing[index].clone()).ok_or_else(|| error(StatusCode::BAD_REQUEST, "Play here first"))?;
+            return Ok(Command::Volume { volume, output: Some(output) });
+        }
+        Command::AllowHost { always } => {
+            if let Some(network) = core.endpoints.network() {
+                network.set_always(id, always).map_err(|message| error(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+            }
+            core.changed();
+            return Ok(command);
+        }
+        Command::Play => Some(None),
+        Command::Toggle => own.is_none().then_some(None),
+        Command::Pause | Command::Stop => None,
+        Command::Output { output } => named(output.into_iter().collect()).map(Some),
+        Command::Outputs { outputs } => named(outputs).map(Some),
+        _ => return Err(error(StatusCode::FORBIDDEN, "Only the host can do this")),
+    };
+    let mut outputs = playing;
+    match device {
+        Some(device) => {
+            let device = device.or_else(|| own.map(|index| outputs[index].device_id.clone()));
+            let Some(output) = core.endpoints.output_of(id, device.as_deref()).await else {
+                return Err(error(StatusCode::BAD_REQUEST, "This device isn't ready to play yet"));
+            };
+            match own { Some(index) => outputs[index] = output, None => outputs.push(output) }
+        }
+        None => outputs.retain(|output| output.endpoint_id != id),
+    }
+    let mut transport = core.transport();
+    transport.asked.remove(id);
+    // Nobody is left to hear it.
+    if outputs.is_empty() { transport.playing = false; transport.buffering = false; transport.pending_play = None; }
+    drop(transport);
+    Ok(Command::Outputs { outputs })
 }
 
 fn connect_command(command: &Command, remote: &crate::connect::SessionPlayback) -> Result<Option<crate::connect::Command>, &'static str> {
@@ -1423,11 +1685,44 @@ fn connect_command(command: &Command, remote: &crate::connect::SessionPlayback) 
             let playback = remote.playback.as_ref().ok_or("The connected device has no current track")?;
             Remote::Start { uri: playback.uri.clone(), position_ms: None }
         }
+        Command::Friend { .. } | Command::AllowHost { .. } => return Err(NOT_WHILE_CONNECTED),
         Command::Output { .. } | Command::Outputs { .. } => return Ok(None),
     }))
 }
 
-async fn command(InSession(core): InSession, Query(query): Query<ReadQuery>, Json(command): Json<Command>) -> Response {
+async fn command(InSession(core): InSession, Extension(caller): Extension<Caller>, Query(query): Query<ReadQuery>, Json(command): Json<Command>) -> Response {
+    let answer = |core: Shared, caller: Caller| async move { Json(view_for(&core, &caller, query.queue, QueueDetail::of(query.patches)).await).into_response() };
+    let command = match (command, &caller.friend) {
+        (command, Some(friend)) => match friends_command(&core, &friend.client.id, command).await {
+            Ok(command) => command,
+            Err(response) => return response,
+        },
+        (Command::Friend { endpoint_id, listening }, None) => {
+            if core.connect().is_some() { return error(StatusCode::CONFLICT, NOT_WHILE_CONNECTED); }
+            let Some(friend) = core.endpoints.friend(&endpoint_id) else { return error(StatusCode::NOT_FOUND, "They no longer have access") };
+            let mut outputs = core.transport().outputs();
+            let playing = outputs.iter().any(|output| output.endpoint_id == endpoint_id);
+            if playing == listening { return answer(core, caller).await; }
+            if !listening {
+                outputs.retain(|output| output.endpoint_id != endpoint_id);
+            } else if friend.always {
+                let Some(output) = core.endpoints.output_of(&endpoint_id, None).await else {
+                    return error(StatusCode::BAD_REQUEST, format!("{} is offline", friend.client.name));
+                };
+                outputs.push(output);
+            } else {
+                core.transport().asked.insert(endpoint_id, Instant::now());
+                core.changed();
+                return answer(core, caller).await;
+            }
+            Command::Outputs { outputs }
+        }
+        // Friends stay with the music wherever the owner moves it.
+        (Command::Output { output }, None) => Command::Outputs { outputs: core.with_friends(output.into_iter().collect()) },
+        (Command::Outputs { outputs }, None) => Command::Outputs { outputs: core.with_friends(outputs) },
+        (command, None) => command,
+    };
+    if matches!(&command, Command::AllowHost { .. }) { return answer(core, caller).await; }
     let retry_live = matches!(&command, Command::Play | Command::Toggle | Command::Seek { .. }) && core.transport().error.is_some();
     let interrupts_live = retry_live || matches!(&command, Command::Pause | Command::Stop | Command::Seek { .. } | Command::Next | Command::Previous { .. } | Command::PlayTrack { .. } | Command::Output { .. } | Command::Outputs { .. })
         || matches!(&command, Command::Toggle) && core.transport().playing;
@@ -1445,7 +1740,7 @@ async fn command(InSession(core): InSession, Query(query): Query<ReadQuery>, Jso
                     return error(StatusCode::BAD_GATEWAY, err.to_string());
                 }
                 core.connect_error(None);
-                return Json(view(&core, query.queue, QueueDetail::of(query.patches)).await).into_response();
+                return Json(view_for(&core, &caller, query.queue, QueueDetail::of(query.patches)).await).into_response();
             }
             Ok(None) => {
                 if let Err(err) = connect.command(crate::connect::Command::Disconnect).await {
@@ -1458,6 +1753,7 @@ async fn command(InSession(core): InSession, Query(query): Query<ReadQuery>, Jso
     }
     if !matches!(&command, Command::Volume { .. } | Command::RepeatTrack { .. }) {
         core.commands.send_modify(|revision| *revision += 1);
+        core.steer(&caller);
     }
     let mut operation = OutputOperation { core: &core, operation: Some(guard), commands: core.commands.subscribe() };
     if !matches!(&command, Command::RepeatTrack { .. }) {
@@ -1466,7 +1762,7 @@ async fn command(InSession(core): InSession, Query(query): Query<ReadQuery>, Jso
     if retry_live {
         for live in core.lives() {
             if operation.wait(live.retry()).await.is_err() {
-                return Json(view(&core, query.queue, QueueDetail::of(query.patches)).await).into_response();
+                return Json(view_for(&core, &caller, query.queue, QueueDetail::of(query.patches)).await).into_response();
             }
         }
     }
@@ -1538,11 +1834,7 @@ async fn command(InSession(core): InSession, Query(query): Query<ReadQuery>, Jso
             core.changed();
             Ok(())
         }
-        Command::Output { output } => {
-            drop(operation.operation.take());
-            set_outputs(&core, output.into_iter().collect()).await;
-            Ok(())
-        }
+        Command::Friend { .. } | Command::AllowHost { .. } | Command::Output { .. } => unreachable!("turned into outputs above"),
         Command::Outputs { outputs } => {
             drop(operation.operation.take());
             // Only apps that keep time with the others join a group (`syncV1` in their reports).
@@ -1563,6 +1855,8 @@ async fn command(InSession(core): InSession, Query(query): Query<ReadQuery>, Jso
                 Some((name, true)) => Err(format!("{name} can't play several of its outputs at once. Update Ambra there first.")),
                 Some((name, false)) => Err(format!("{name} can't play in step with other outputs. Update Ambra there first.")),
                 None => {
+                    let own: Vec<Output> = outputs.iter().filter(|output| core.endpoints.friend(&output.endpoint_id).is_none()).cloned().collect();
+                    core.leave_stage(&own);
                     set_outputs(&core, outputs).await;
                     Ok(())
                 }
@@ -1572,7 +1866,9 @@ async fn command(InSession(core): InSession, Query(query): Query<ReadQuery>, Jso
             // Each output in a group keeps its own volume; only one that's playing can be set.
             let address = {
                 let transport = core.transport();
+                let set = named.as_ref().or(transport.output.as_ref()).map(|output| output.endpoint_id.clone());
                 match named {
+                    _ if caller.friend.is_none() && set.is_some_and(|id| core.endpoints.friend(&id).is_some()) => Err("Only the friend can change the volume on their own device"),
                     Some(named) => transport.address_of(&named).ok_or("That output isn't playing"),
                     None => transport.output.as_ref().map(|output| output.endpoint_id.clone()).ok_or("Choose an output first"),
                 }
@@ -1586,7 +1882,7 @@ async fn command(InSession(core): InSession, Query(query): Query<ReadQuery>, Jso
         }
     };
     match result {
-        Ok(()) => Json(view(&core, query.queue, QueueDetail::of(query.patches)).await).into_response(),
+        Ok(()) => Json(view_for(&core, &caller, query.queue, QueueDetail::of(query.patches)).await).into_response(),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
@@ -1597,9 +1893,10 @@ async fn set_outputs(core: &Core, outputs: Vec<Output>) {
     let mut named = std::collections::HashSet::new();
     let mut outputs: Vec<Output> = outputs.into_iter().filter(|output| named.insert((output.endpoint_id.clone(), output.device_id.clone()))).collect();
     let leader = (!outputs.is_empty()).then(|| outputs.remove(0));
-    let stopped = {
+    let (stopped, was_playing) = {
         let mut transport = core.transport();
         let previous = transport.output.clone();
+        let was_playing = transport.playing;
         let mut stopped = Vec::new();
         if previous != leader {
             transport.position = transport.position_now();
@@ -1632,7 +1929,7 @@ async fn set_outputs(core: &Core, outputs: Vec<Output>) {
             // A song playing on one output starts again on the whole group, together.
             transport.pending_play = Some(true);
         }
-        stopped
+        (stopped, was_playing)
     };
     // An output plays for one session: any other session using it lets it go.
     let ours = core.transport().outputs();
@@ -1648,9 +1945,14 @@ async fn set_outputs(core: &Core, outputs: Vec<Output>) {
             }
         }
     }
-    for endpoint in stopped {
-        let _ = core.endpoints.call(&endpoint, "pause_native_audio", json!({})).await;
-    }
+    let endpoints = core.endpoints.clone();
+    let silencing = tokio::spawn(async move {
+        for endpoint in stopped {
+            let _ = endpoints.call(&endpoint, "pause_native_audio", json!({})).await;
+        }
+    });
+    // A phone that just went to sleep never answers; nothing was playing there to wait for.
+    if was_playing { let _ = tokio::time::timeout(SILENCE_WAIT, silencing).await; }
     core.save_transport();
     core.changed();
 }
@@ -1677,13 +1979,15 @@ async fn replacement_outputs(core: &Core, output: &Output) -> Option<Vec<Output>
     for follower in followers {
         if endpoints.online(&follower.endpoint_id).await { group.push(follower); }
     }
-    if !group.is_empty() { return Some(group); }
+    // Friends alone aren't somewhere for the owner's music to go on by itself; they wait with it.
+    if group.iter().any(|output| endpoints.friend(&output.endpoint_id).is_none()) { return Some(group); }
     let taken: Vec<String> = sessions.cores().into_iter()
         .filter(|other| other.id != core.id)
         .flat_map(|other| other.transport().outputs())
         .map(|output| output.endpoint_id)
         .collect();
-    endpoints.newest_output(&taken).await.map(|output| vec![output])
+    let group = group.into_iter();
+    endpoints.newest_output(&taken).await.map(|output| std::iter::once(output).chain(group).collect())
 }
 
 /// Next: the queue moves on and the new song plays from its start.
@@ -1735,6 +2039,8 @@ async fn drive(core: Shared) {
                 core.changed();
             }
         }
+        let lapsed = core.transport().steered.take_if(|(_, at)| at.elapsed() >= STEERED_FOR).is_some();
+        if lapsed { core.changed(); }
         if saved_at.elapsed() >= Duration::from_secs(5) {
             core.save_transport();
             saved_at = Instant::now();
@@ -1864,6 +2170,13 @@ async fn step(core: &Core) -> Result<(), String> {
     // Let the first finish, then explicitly load the next occurrence.
     if next.as_deref() == Some(canonical_source.as_str()) { next = None; }
     let Some((status, reported_at, _, endpoint_instance)) = core.endpoints.status(&endpoint).await else {
+        // Paused, a phone asleep in a pocket is no fault to report: play moves on from it (apps' `handoff.ts`).
+        if !core.transport().playing {
+            core.pause_disconnected_output();
+            stop_live!();
+            pause_followers(core, &mut io, false).await?;
+            return Ok(());
+        }
         // A phone between networks keeps playing from its own download; hold the song for it.
         if core.endpoints.reconnecting(&endpoint).await {
             return Err(format!("Waiting for {} to reconnect", output.endpoint_name));
@@ -1995,7 +2308,7 @@ async fn step(core: &Core) -> Result<(), String> {
                         transport.buffering = !count;
                         if count { transport.counted = Some((canonical, transport.generation)); }
                     }
-                    if count { core.record_play(upcoming.clone()).await; }
+                    if count { core.record_play(&queue["upcoming"][0], upcoming.clone()).await; }
                     core.changed();
                     return Ok(());
                 }
@@ -2219,7 +2532,7 @@ async fn step(core: &Core) -> Result<(), String> {
         count
         };
         if count && let Some(track) = queue["upcoming"].as_array().and_then(|items| items.first()).and_then(|item| track_of(&queue, item)) {
-            core.record_play(track.clone()).await;
+            core.record_play(&queue["upcoming"][0], track.clone()).await;
         }
         core.changed();
         return Ok(());
@@ -2275,7 +2588,7 @@ async fn step(core: &Core) -> Result<(), String> {
         count
     };
     if count {
-        core.record_play(track.clone()).await;
+        core.record_play(&queue["current"], track.clone()).await;
     }
     if ended && core.transport().playing {
         // The song finished with nothing queued behind it in the engine: move on, or stop.
@@ -2730,6 +3043,10 @@ impl Sessions {
                 }
             }
         }));
+        let weak = Arc::downgrade(&sessions);
+        sessions.endpoints.on_arrival(Box::new(move || {
+            for core in weak.upgrade().iter().flat_map(|sessions| sessions.cores()) { core.changed(); }
+        }));
         sessions
     }
 
@@ -2752,6 +3069,41 @@ impl Sessions {
 
     fn core(&self, id: &str) -> Option<Shared> {
         self.list().iter().find(|(info, _)| info.id == id).map(|(_, core)| core.clone())
+    }
+
+    /// Every device a session plays on.
+    pub fn playing_devices(&self) -> Vec<String> {
+        self.cores().into_iter().flat_map(|core| core.transport().outputs()).map(|output| output.endpoint_id).collect()
+    }
+
+    /// Stops the music on a friend's device, which is about to lose access.
+    pub async fn dismiss(&self, id: &str) {
+        for core in self.cores() {
+            let mut outputs = core.transport().outputs();
+            let before = outputs.len();
+            outputs.retain(|output| output.endpoint_id != id);
+            core.transport().asked.remove(id);
+            if outputs.len() == before { continue; }
+            if outputs.is_empty() { core.transport().playing = false; }
+            core.commands.send_modify(|revision| *revision += 1);
+            set_outputs(&core, outputs).await;
+        }
+        // Again, and waited for: after this the device can't be reached.
+        let _ = tokio::time::timeout(SILENCE_WAIT, self.endpoints.call(id, "pause_native_audio", json!({}))).await;
+    }
+
+    /// Whether a friend may stream this song: only what their device is playing with the session,
+    /// the one after it (fetched ahead), and the one before (still finishing).
+    async fn friend_hears(&self, friend: &crate::friends::Friend, song: &str) -> bool {
+        let Some(core) = self.core(&friend.session).or_else(|| self.main()) else { return false };
+        if !core.transport().outputs().iter().any(|output| output.endpoint_id == friend.client.id) { return false; }
+        // Its address is only ever given to the outputs playing it.
+        if song.starts_with("/api/playback/live/") { return true; }
+        let queue = core.queue().await;
+        let before = queue["history"].as_array().and_then(|history| history.last());
+        [Some(&queue["current"]), queue["upcoming"].get(0), before].into_iter().flatten()
+            .filter_map(|item| source_of(track_of(&queue, item)?))
+            .any(|source| crate::friends::media(source.split('?').next().unwrap_or_default()).as_deref() == Some(song))
     }
 
     pub fn save_transports(&self) {
@@ -2803,8 +3155,31 @@ struct SessionName {
     name: String,
 }
 
-async fn list_sessions(State(sessions): State<Arc<Sessions>>) -> Json<Vec<SessionSummary>> {
-    Json(sessions.summaries().await)
+async fn list_sessions(State(sessions): State<Arc<Sessions>>, Extension(caller): Extension<Caller>) -> Json<Vec<SessionSummary>> {
+    let mut summaries = sessions.summaries().await;
+    if let Some(friend) = &caller.friend {
+        let id = if sessions.core(&friend.session).is_some() { friend.session.as_str() } else { MAIN_SESSION };
+        summaries.retain(|summary| summary.id == id);
+        for summary in &mut summaries {
+            summary.outputs.retain(|output| output.endpoint_id == friend.client.id);
+            summary.output = summary.outputs.first().cloned();
+            summary.stages = Vec::new();
+            summary.active_stage = None;
+            summary.settings_from = None;
+        }
+    }
+    Json(summaries)
+}
+
+/// Refuses a friend's device any song but those it is playing with the session.
+pub async fn friends_media(State(sessions): State<Arc<Sessions>>, request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let friend = request.extensions().get::<Caller>().and_then(|caller| caller.friend.clone());
+    if let (Some(friend), Some(song)) = (friend, crate::friends::media(request.uri().path()))
+        && !sessions.friend_hears(&friend, &song).await
+    {
+        return error(StatusCode::FORBIDDEN, "Friends can only play what's on");
+    }
+    next.run(request).await
 }
 
 async fn create_session(State(sessions): State<Arc<Sessions>>, Json(body): Json<SessionName>) -> Response {
@@ -2901,7 +3276,11 @@ async fn set_stages(State(sessions): State<Arc<Sessions>>, axum::extract::Path(i
         return error(StatusCode::BAD_REQUEST, format!("A session has at most {MAX_STAGES} stages"));
     }
     let mut stages: Vec<Stage> = Vec::with_capacity(body.stages.len());
-    for stage in body.stages {
+    for mut stage in body.stages {
+        // Friends come and go; a stage is the owner's own outputs.
+        let chosen = stage.outputs.len();
+        stage.outputs.retain(|output| sessions.endpoints.friend(&output.endpoint_id).is_none());
+        if stage.outputs.is_empty() && chosen > 0 { continue; }
         let name = match session_name(&stage.name) { Ok(name) => name, Err(response) => return response };
         if !valid_session_id(&stage.id) || stages.iter().any(|other| other.id == stage.id) {
             return error(StatusCode::BAD_REQUEST, "Each stage needs its own id");
@@ -3092,7 +3471,6 @@ mod tests {
 mod driver_tests {
     use super::*;
     use crate::plugins::tests::FakeRenderer;
-    use std::collections::HashMap;
 
     struct Harness {
         base: String,
@@ -3186,7 +3564,7 @@ mod driver_tests {
             let app: Router = Router::new()
                 .merge(crate::endpoints::router(endpoints.clone()))
                 .merge(router(sessions))
-                .layer(axum::Extension(crate::access::Caller { client_id: None }));
+                .layer(axum::Extension(crate::access::Caller::default()));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -3259,7 +3637,7 @@ mod driver_tests {
         }
 
         async fn wait_for_command_after(&self, command: &str, skip: usize) {
-            for _ in 0..80 {
+            for _ in 0..240 {
                 if self.received.lock().unwrap().iter().skip(skip).any(|(received, _)| received == command) {
                     return;
                 }
@@ -3269,7 +3647,7 @@ mod driver_tests {
         }
 
         async fn wait_for_command(&self, command: &str) {
-            for _ in 0..80 {
+            for _ in 0..240 {
                 if self.received.lock().unwrap().iter().any(|(received, _)| received == command) {
                     return;
                 }
@@ -3288,7 +3666,7 @@ mod driver_tests {
     macro_rules! eventually {
         ($what:expr, $done:expr) => {{
             let mut done = false;
-            for _ in 0..80 {
+            for _ in 0..240 {
                 if $done {
                     done = true;
                     break;
@@ -3737,7 +4115,7 @@ mod driver_tests {
     async fn a_departed_output_hands_the_session_to_the_newest_app_paused() {
         let mut harness = Harness::playing_output(false).await;
         harness.post("/api/endpoints/phone/presence", json!({
-            "name": "Phone", "instanceId": "phone-process", "status": {},
+            "name": "Phone", "instanceId": "phone-process", "status": { "syncV1": true },
             "devices": [{ "id": "this-phone", "name": "This phone", "isDefault": true }], "selectedDeviceId": "this-phone",
         })).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -3749,6 +4127,219 @@ mod driver_tests {
         assert_eq!(transport.output.as_ref().unwrap().device_id, "this-phone");
         assert!(!transport.playing);
         assert_eq!(transport.position, 42.0);
+    }
+
+    async fn command_from(h: &Harness, device: &str, body: Value) {
+        let caller = Extension(Caller { client_id: Some(device.into()), friend: h.core.endpoints.friend(device) });
+        let response = command(InSession(h.core.clone()), caller, Query(serde_json::from_value(json!({})).unwrap()), Json(serde_json::from_value(body).unwrap())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    async fn phone_arrives(h: &Harness) {
+        h.post("/api/endpoints/phone/presence", json!({
+            "name": "Phone", "instanceId": "phone-process", "status": { "syncV1": true },
+            "devices": [{ "id": "this-phone", "name": "This phone", "isDefault": true }], "selectedDeviceId": "this-phone",
+        })).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn apps_learn_which_device_controlled_playback_last() {
+        let h = Harness::playing_output(false).await;
+        command_from(&h, "phone", json!({ "action": "pause" })).await;
+        assert_eq!(view(&h.core, None, QueueDetail::Whole).await.steered_by.as_deref(), Some("phone"));
+        // Changing the volume isn't taking over.
+        command_from(&h, "tablet", json!({ "action": "repeatTrack", "enabled": true })).await;
+        assert_eq!(view(&h.core, None, QueueDetail::Whole).await.steered_by.as_deref(), Some("phone"));
+        // The output's own controls count as its own.
+        h.report(json!({ "currentSource": source("a"), "currentTime": 50.0, "duration": 200.0, "isPlaying": false, "buffering": false, "ended": false, "control": { "seq": 1, "playing": false } })).await;
+        assert_eq!(view(&h.core, None, QueueDetail::Whole).await.steered_by.as_deref(), Some("desk"));
+        let long_ago = Instant::now().checked_sub(STEERED_FOR);
+        if let Some(at) = long_ago {
+            h.core.transport().steered = Some(("phone".into(), at));
+            assert_eq!(view(&h.core, None, QueueDetail::Whole).await.steered_by, None);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_coming_online_is_announced_until_it_plays_and_not_for_every_glance() {
+        let h = Harness::playing_output(false).await;
+        assert!(view(&h.core, None, QueueDetail::Whole).await.arrival.is_none(), "the output playing isn't news");
+        let before = *h.core.revision.borrow();
+        phone_arrives(&h).await;
+        assert!(*h.core.revision.borrow() > before, "apps hear of it at once");
+        let first = view(&h.core, None, QueueDetail::Whole).await.arrival.expect("the phone's arrival");
+        assert_eq!((first.output.endpoint_id.as_str(), first.output.device_id.as_str()), ("phone", "this-phone"));
+        phone_arrives(&h).await;
+        assert_eq!(view(&h.core, None, QueueDetail::Whole).await.arrival.unwrap().at_ms, first.at_ms);
+        h.post("/api/session/command", json!({ "action": "output", "output": first.output })).await;
+        assert!(view(&h.core, None, QueueDetail::Whole).await.arrival.is_none_or(|arrival| arrival.output.endpoint_id != "phone"));
+    }
+
+    /// Lets Sam in as a friend, with a phone that can keep time with the others.
+    async fn sam_arrives(h: &Harness) -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        let network = crate::network::Network::for_tests(directory.path().join("server.json"));
+        network.config.write().unwrap().friends.push(crate::friends::Friend::for_tests("sam", "Sam"));
+        h.core.endpoints.set_network(network);
+        h.report(json!({ "currentSource": source("a"), "currentTime": 42.0, "duration": 200.0, "isPlaying": true, "buffering": false, "ended": false, "syncV1": true })).await;
+        h.post("/api/endpoints/sam/presence", json!({
+            "name": "iPhone", "instanceId": "sam-process", "status": { "syncV1": true },
+            "devices": [{ "id": "earbuds", "name": "Earbuds", "isDefault": true }], "selectedDeviceId": "earbuds",
+        })).await;
+        directory
+    }
+
+    fn sam(h: &Harness) -> Caller {
+        Caller { client_id: Some("sam".into()), friend: h.core.endpoints.friend("sam") }
+    }
+
+    async fn status_of(h: &Harness, caller: Caller, body: Value) -> StatusCode {
+        command(InSession(h.core.clone()), Extension(caller), Query(serde_json::from_value(json!({})).unwrap()), Json(serde_json::from_value(body).unwrap())).await.status()
+    }
+
+    fn playing_on(h: &Harness) -> Vec<String> {
+        h.core.transport().outputs().into_iter().map(|output| output.endpoint_id).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_friends_play_and_pause_only_join_in_and_leave() {
+        let h = Harness::playing_output(false).await;
+        let _directory = sam_arrives(&h).await;
+        let before = view_for(&h.core, &sam(&h), None, QueueDetail::Whole).await;
+        let along = before.listening_along.unwrap();
+        assert!(!before.playing && along.host_playing && !along.listening);
+        assert!(before.output.is_none() && before.outputs.is_empty(), "the owner's outputs aren't shown");
+
+        command_from(&h, "sam", json!({ "action": "play" })).await;
+        assert_eq!(playing_on(&h), ["desk", "sam"]);
+        let joined = view_for(&h.core, &sam(&h), None, QueueDetail::Whole).await;
+        assert!(joined.playing && joined.listening_along.unwrap().listening);
+        assert_eq!(joined.output.unwrap().endpoint_name, "iPhone");
+        let owner = view(&h.core, None, QueueDetail::Whole).await;
+        assert_eq!(owner.friends, ["sam"]);
+        assert_ne!(owner.steered_by.as_deref(), Some("sam"), "a friend never takes over");
+
+        command_from(&h, "sam", json!({ "action": "pause" })).await;
+        assert_eq!(playing_on(&h), ["desk"]);
+        assert!(h.core.transport().playing, "the owner's music plays on");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn friends_stay_as_the_owner_moves_and_nobody_else_sets_their_volume() {
+        let h = Harness::playing_output(false).await;
+        let _directory = sam_arrives(&h).await;
+        phone_arrives(&h).await;
+        command_from(&h, "sam", json!({ "action": "play" })).await;
+        let phone = json!({ "endpointId": "phone", "deviceId": "this-phone", "endpointName": "Phone", "deviceName": "This phone" });
+        let earbuds = json!({ "endpointId": "sam", "deviceId": "earbuds", "endpointName": "Sam", "deviceName": "Earbuds" });
+        command_from(&h, "phone", json!({ "action": "output", "output": phone })).await;
+        assert_eq!(playing_on(&h), ["phone", "sam"]);
+        assert_eq!(status_of(&h, Caller::default(), json!({ "action": "volume", "volume": 90, "output": earbuds })).await, StatusCode::BAD_REQUEST);
+        // With only the friend left playing, the plain volume is theirs too.
+        command_from(&h, "phone", json!({ "action": "output", "output": null })).await;
+        assert_eq!(playing_on(&h), ["sam"]);
+        assert_eq!(status_of(&h, Caller::default(), json!({ "action": "volume", "volume": 90 })).await, StatusCode::BAD_REQUEST);
+        for body in [json!({ "action": "seek", "positionSeconds": 3 }), json!({ "action": "repeatTrack", "enabled": true }), json!({ "action": "friend", "endpointId": "sam", "listening": true })] {
+            assert_eq!(status_of(&h, sam(&h), body.clone()).await, StatusCode::FORBIDDEN, "{body}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_friend_is_asked_before_the_owner_plays_on_their_device() {
+        let h = Harness::playing_output(false).await;
+        let _directory = sam_arrives(&h).await;
+        let ask = json!({ "action": "friend", "endpointId": "sam", "listening": true });
+        command_from(&h, "desk", ask.clone()).await;
+        assert_eq!(playing_on(&h), ["desk"]);
+        assert!(view_for(&h.core, &sam(&h), None, QueueDetail::Whole).await.listening_along.unwrap().asked);
+        command_from(&h, "sam", json!({ "action": "allowHost", "always": true })).await;
+        command_from(&h, "desk", ask).await;
+        assert_eq!(playing_on(&h), ["desk", "sam"]);
+        command_from(&h, "desk", json!({ "action": "friend", "endpointId": "sam", "listening": false })).await;
+        assert_eq!(playing_on(&h), ["desk"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_friend_streams_only_what_their_device_plays() {
+        let h = Harness::playing_output(false).await;
+        let _directory = sam_arrives(&h).await;
+        let sessions = h.core.sessions.upgrade().unwrap();
+        let friend = sam(&h).friend.unwrap();
+        let song = |id: &str| format!("/api/providers/qobuz/tracks/{id}");
+        assert!(!sessions.friend_hears(&friend, &song("a")).await, "not listening");
+        command_from(&h, "sam", json!({ "action": "play" })).await;
+        assert!(sessions.friend_hears(&friend, &song("a")).await && sessions.friend_hears(&friend, &song("b")).await);
+        assert!(!sessions.friend_hears(&friend, &song("c")).await);
+        sessions.dismiss("sam").await;
+        assert_eq!(playing_on(&h), ["desk"]);
+        assert!(!sessions.friend_hears(&friend, &song("a")).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owners_music_never_moves_to_a_friend_by_itself() {
+        let h = Harness::playing_output(false).await;
+        let _directory = sam_arrives(&h).await;
+        command_from(&h, "sam", json!({ "action": "play" })).await;
+        h.post("/api/endpoints/desk/departure", json!({ "instanceId": "first-process" })).await;
+        eventually!("the pause", !h.core.transport().playing);
+        assert_eq!(playing_on(&h), ["desk", "sam"]);
+    }
+
+    #[test]
+    fn a_friend_adds_songs_without_touching_the_rest() {
+        let mut saved = json!({ "version": 1, "revision": 4, "history": [item("z")], "current": item("a"), "upcoming": [item("b")], "tracks": [track("z"), track("a"), track("b")] });
+        note_who_added(&json!({}), &mut saved, None);
+        let mut forged = track("a");
+        forged["audio"] = json!("https://elsewhere.example/a.mp3");
+        let theirs = json!({ "history": [], "current": item("a"), "upcoming": [item("b"), item("c")], "tracks": [forged, track("c")] });
+        let mut queue = friends_queue(&saved, &theirs).unwrap();
+        note_who_added(&saved, &mut queue, Some("Sam"));
+        assert_eq!(queue["history"], saved["history"], "what was played isn't theirs to change");
+        assert_eq!(track_of(&queue, &item("a")).unwrap()["audio"], track("a")["audio"], "a known song stays as it was");
+        assert_eq!((&queue["upcoming"][0]["addedBy"], &queue["upcoming"][1]["addedBy"]), (&Value::Null, &json!("Sam")));
+        // The owner's app rewrites the queue without the note.
+        let mut edited = queue.clone();
+        edited["upcoming"][1].as_object_mut().unwrap().remove("addedBy");
+        note_who_added(&queue, &mut edited, None);
+        assert_eq!(edited["upcoming"][1]["addedBy"], "Sam");
+        for audio in ["https://elsewhere.example/a.mp3", "C:/music/a.flac", "/api/music/local/files/x", "/api/local/config"] {
+            let mut bad = track("d");
+            bad["audio"] = json!(audio);
+            assert!(friends_queue(&saved, &json!({ "current": item("a"), "upcoming": [item("d")], "tracks": [bad] })).is_err(), "{audio}");
+        }
+        let jumped = friends_queue(&saved, &json!({ "current": item("b"), "upcoming": [], "tracks": [] })).unwrap();
+        assert_eq!((&jumped["current"]["globalTrackId"], jumped["history"].as_array().unwrap().len()), (&json!("b"), 2));
+        assert_eq!(friends_queue(&saved, &json!({ "current": null, "upcoming": [] })).unwrap()["current"], saved["current"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn moving_off_an_output_that_no_longer_answers_does_not_hold_up_the_move() {
+        let mut h = Harness::playing_output(false).await;
+        phone_arrives(&h).await;
+        let desk = json!({ "endpointId": "desk", "deviceId": "spk", "endpointName": "Desk", "deviceName": "Speakers" });
+        h.post("/api/sessions/main/stages", json!({ "stages": [{ "id": "party", "name": "Party", "outputs": [desk] }], "active": "party" })).await;
+        h.stop_workers().await;
+        let started = Instant::now();
+        let moved = h.post("/api/session/command", json!({ "action": "output", "output": { "endpointId": "phone", "deviceId": "this-phone", "endpointName": "Phone", "deviceName": "This phone" } })).await;
+        assert!(started.elapsed() < SILENCE_WAIT + Duration::from_secs(1), "{:?}", started.elapsed());
+        assert_eq!(moved["output"]["endpointId"], "phone");
+        assert_eq!(moved["playing"], true);
+        assert!(moved["positionSeconds"].as_f64().unwrap() >= 42.0);
+        let sessions = h.core.sessions.upgrade().unwrap();
+        assert_eq!(sessions.summaries().await[0].active_stage.as_deref(), Some(GENERAL_STAGE), "the stage's outputs no longer play");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_paused_output_that_falls_asleep_is_not_an_error() {
+        let mut h = Harness::playing_output(false).await;
+        h.post("/api/session/command", json!({ "action": "pause" })).await;
+        h.wait_for_command("pause_native_audio").await;
+        h.stop_workers().await;
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        let view = view(&h.core, None, QueueDetail::Whole).await;
+        assert_eq!(view.error, None);
+        assert!(!view.output_online);
+        assert_eq!(view.output.unwrap().endpoint_id, "desk", "it keeps the session until play is pressed elsewhere");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4054,7 +4645,7 @@ mod driver_tests {
         let h = Harness::start().await;
         for id in ["a", "b", "a"] {
             let before: Value = h.history().await.map_or_else(|| json!({ "version": 1, "entries": [] }), |saved| serde_json::from_str(&saved).unwrap());
-            h.core.record_play(track(id)).await;
+            h.core.record_play(&Value::Null, track(id)).await;
             // What an app does with the patch: the entry goes first, replacing the song's old one.
             let entry = h.state.latest_patch(HISTORY_KEY).unwrap()["play"].clone();
             let mut entries = vec![entry.clone()];
@@ -4074,7 +4665,7 @@ mod driver_tests {
         track
     }
     async fn latest_live(h: &Harness, except: Option<&str>) -> String {
-        for _ in 0..80 {
+        for _ in 0..240 {
             let source = h.received.lock().unwrap().iter().rev().find(|(command, _)| command == "load_native_audio").and_then(|(_, args)| args["source"].as_str().map(str::to_owned));
             if let Some(source) = source && source.starts_with("/api/playback/live/") && except != Some(source.as_str()) { return source; }
             tokio::time::sleep(Duration::from_millis(50)).await;

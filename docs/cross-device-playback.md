@@ -38,6 +38,49 @@ links. Approve the code with `ambra approve <code>` on the server machine. Joini
 and disconnecting preserve device files, playlists, history, and settings.
 See [ownership and migration](https://github.com/tetrumdev/ambra/blob/main/docs/local-clients.md).
 
+## Moving between devices
+
+Opening Ambra on a device never moves the music. Play starts on the device it is pressed on, with
+one exception: the device that last controlled a session within ten minutes acts as its remote, so
+play resumes on the output the session already has. If that output is gone, play starts here. While
+a session is paused, the output name and volume show where play will go.
+
+While music plays, moving it is offered instead of done:
+
+- A device that opens while another plays shows **Play here** and **Play together**.
+- The device that is playing shows **Hand off** and **Play together** when another comes online.
+
+When play moves the music off a device that is still online, a notice offers **Undo**. The session
+view carries what clients need for this: `steeredBy`, the client that last controlled the session,
+and `arrival`, the output that came online most recently. Clients on a server without them always
+start playback on the device where play is pressed.
+
+## Friends
+
+A friend can listen along on their own device without being paired as one of yours. Create an
+invite in the desktop app under **Settings, Devices, Friends**, or in the mobile app under
+**Settings**, your server, **Friends**. Give it a name and choose how long the friend may stay.
+The invite link works for 24 hours and lets one device in, without a code to approve. Removing a
+friend disconnects them at once.
+
+A friend can:
+
+- Start and stop the music on their own device. Their play and pause never affect anyone else.
+- Search, add songs to the queue, reorder it, and skip.
+- Set their own volume. You cannot change it, or any other setting on their device.
+
+A friend cannot see your library, playlists, history, sessions, other outputs or settings, cannot
+seek, and cannot start music while yours is paused. Everything they may request is listed in
+`friends.rs`; a new route is closed to friends until it is added there.
+
+To play for a friend, tick their name in the volume menu. Their device asks them first, and the
+question stands for 60 seconds. They can choose to always allow it. Moving the music between your
+own devices keeps friends listening. Songs a friend adds show who added them.
+
+An invite is a pairing link followed by `?invite=<secret>`. A client removes that part before it
+opens the link, and sends the secret as `invite` in `POST /api/pair/request`. Friends are stored
+in `server.json` under `friends`, apart from `pairedClients`.
+
 ## Spotify Connect
 
 Open the desktop volume menu and choose **Spotify Connect** in the main shared

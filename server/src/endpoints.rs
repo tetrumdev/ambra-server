@@ -90,6 +90,8 @@ struct Endpoint {
     seen: Instant,
     /// When the app there last came online: opened, restarted, or back after being out of reach.
     arrived: Instant,
+    /// When other apps were told it came online (`server_time_ms`); none until it has named an output.
+    announced_ms: Option<f64>,
     queue: VecDeque<QueuedCommand>,
     work: Arc<Notify>,
 }
@@ -103,10 +105,17 @@ pub struct Endpoints {
     reported: Notify,
     /// Hears every playback report as it arrives, even while the core waits on the output.
     on_report: OnceLock<ReportHook>,
+    /// Hears a device come online that wasn't only away for a moment.
+    on_arrival: OnceLock<ArrivalHook>,
+    /// Knows which devices are friends' (`friends.rs`).
+    network: OnceLock<crate::network::SharedNetwork>,
 }
 
 /// The endpoint, its report, its instance and when the report was sampled.
 pub type ReportHook = Box<dyn Fn(&str, &Value, &str, Instant) + Send + Sync>;
+pub type ArrivalHook = Box<dyn Fn() + Send + Sync>;
+/// How long apps are told of a device that came online.
+const ARRIVAL_SHOWN_MS: f64 = 20_000.0;
 
 struct WaitingCommand {
     endpoint_id: String,
@@ -162,14 +171,18 @@ struct EndpointView {
     available_devices: Value,
     selected_device_id: Value,
     status: Value,
+    /// A friend's device: the owner can play on it, but not set its volume.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    friend: bool,
 }
 
-async fn list(State(endpoints): State<Shared>) -> Json<Vec<EndpointView>> {
+async fn list(State(shared): State<Shared>, Extension(caller): Extension<Caller>) -> Json<Vec<EndpointView>> {
+    let endpoints = &shared;
     let mut endpoints = endpoints.endpoints.lock().await;
     endpoints.retain(|_, endpoint| endpoint.seen.elapsed() < RECONNECT_GRACE.max(OFFLINE_AFTER * 4));
     let mut online = endpoints
         .iter()
-        .filter(|(_, endpoint)| endpoint.online())
+        .filter(|(id, endpoint)| endpoint.online() && (caller.friend.is_none() || caller.client_id.as_ref() == Some(*id)))
         .map(|(id, endpoint)| EndpointView {
             id: id.clone(),
             name: endpoint.name.clone(),
@@ -178,6 +191,7 @@ async fn list(State(endpoints): State<Shared>) -> Json<Vec<EndpointView>> {
             available_devices: endpoint.devices.clone(),
             selected_device_id: endpoint.selected_device_id.clone(),
             status: endpoint.status.clone(),
+            friend: shared.friend(id).is_some(),
         })
         .collect::<Vec<_>>();
     online.sort_by(|a, b| a.name.cmp(&b.name));
@@ -203,6 +217,21 @@ struct Presence {
 impl Endpoint {
     fn online(&self) -> bool {
         !self.departed && self.seen.elapsed() < OFFLINE_AFTER
+    }
+
+    /// The output it would play on: its chosen device, else its default, else its first.
+    fn preferred_output(&self, id: &str) -> Option<crate::session::Output> {
+        let devices: Vec<&Value> = self.devices.as_array()?.iter()
+            .filter(|device| device["enabled"] != false && device["id"].is_string()).collect();
+        let device = devices.iter().find(|device| device["id"] == self.selected_device_id)
+            .or_else(|| devices.iter().find(|device| device["isDefault"] == true))
+            .or_else(|| devices.first())?;
+        Some(crate::session::Output {
+            endpoint_id: id.to_owned(),
+            device_id: device["id"].as_str()?.to_owned(),
+            endpoint_name: self.name.clone(),
+            device_name: device["name"].as_str().unwrap_or(&self.name).to_owned(),
+        })
     }
 
     /// How much longer than usual a report sampled at `sampled_ms`, on the output's clock, took
@@ -244,6 +273,7 @@ async fn presence(State(shared): State<Shared>, Extension(caller): Extension<Cal
         clock_samples: VecDeque::new(),
         seen: Instant::now(),
         arrived: Instant::now(),
+        announced_ms: None,
         queue: VecDeque::new(),
         work: Arc::new(Notify::new()),
     });
@@ -251,8 +281,11 @@ async fn presence(State(shared): State<Shared>, Extension(caller): Extension<Cal
         return error(StatusCode::CONFLICT, "This output instance has departed");
     }
     if !endpoint.online() { endpoint.arrived = Instant::now(); }
+    // A phone asleep for a minute, or a computer changing networks, was never really gone.
+    if endpoint.departed || endpoint.seen.elapsed() >= RECONNECT_GRACE { endpoint.announced_ms = None; }
     endpoint.departed = false;
-    endpoint.name = report.name.trim().to_owned();
+    // Phones mostly call themselves "iPhone"; a friend goes by the name on their invite.
+    endpoint.name = caller.friend.as_ref().map_or_else(|| report.name.trim(), |friend| friend.client.name.as_str()).to_owned();
     if endpoint.instance_id != report.instance_id {
         endpoint.arrived = Instant::now();
         endpoint.queue.clear();
@@ -267,6 +300,8 @@ async fn presence(State(shared): State<Shared>, Extension(caller): Extension<Cal
     if let Some(selected) = report.selected_device_id {
         endpoint.selected_device_id = selected;
     }
+    let arrival = endpoint.announced_ms.is_none() && endpoint.preferred_output(&endpoint_id).is_some();
+    if arrival { endpoint.announced_ms = Some(crate::session::server_time_ms()); }
     if let Some(status) = report.status {
         let now = Instant::now();
         // Beyond a second it's a stalled request, not the network's usual delay.
@@ -280,7 +315,10 @@ async fn presence(State(shared): State<Shared>, Extension(caller): Extension<Cal
         drop(endpoints);
         if let Some(hook) = shared.on_report.get() { hook(&endpoint_id, &status, &instance, sampled_at); }
         shared.reported.notify_one();
+    } else {
+        drop(endpoints);
     }
+    if arrival && let Some(hook) = shared.on_arrival.get() { hook(); }
     Json(json!({})).into_response()
 }
 
@@ -376,7 +414,11 @@ struct CommandRequest {
     args: Value,
 }
 
-async fn command(State(endpoints): State<Shared>, Path(endpoint_id): Path<String>, Json(request): Json<CommandRequest>) -> Response {
+async fn command(State(endpoints): State<Shared>, Extension(caller): Extension<Caller>, Path(endpoint_id): Path<String>, Json(request): Json<CommandRequest>) -> Response {
+    let own = caller.client_id.as_deref() == Some(endpoint_id.as_str());
+    if !own && request.command != "native_audio_status" && (caller.friend.is_some() || endpoints.friend(&endpoint_id).is_some()) {
+        return error(StatusCode::FORBIDDEN, "Only the friend can change the sound on their own device");
+    }
     if request.command == "native_audio_status" {
         let endpoints = endpoints.endpoints.lock().await;
         return match endpoints.get(&endpoint_id).filter(|endpoint| endpoint.online()) {
@@ -411,6 +453,37 @@ impl Endpoints {
     /// Runs `hook` on every playback report from now on; only the first hook is kept.
     pub fn on_report(&self, hook: ReportHook) {
         let _ = self.on_report.set(hook);
+    }
+
+    /// Runs `hook` whenever a device comes online; only the first hook is kept.
+    pub fn on_arrival(&self, hook: ArrivalHook) {
+        let _ = self.on_arrival.set(hook);
+    }
+
+    pub fn set_network(&self, network: crate::network::SharedNetwork) {
+        let _ = self.network.set(network);
+    }
+
+    /// The friend a device belongs to, if it's a friend's.
+    pub fn friend(&self, endpoint_id: &str) -> Option<crate::friends::Friend> {
+        self.network.get()?.friend(endpoint_id)
+    }
+
+    pub fn network(&self) -> Option<&crate::network::SharedNetwork> {
+        self.network.get()
+    }
+
+    /// The output a device plays on: the one named, else the one it would choose itself.
+    pub async fn output_of(&self, endpoint_id: &str, device_id: Option<&str>) -> Option<crate::session::Output> {
+        let endpoints = self.endpoints.lock().await;
+        let endpoint = endpoints.get(endpoint_id).filter(|endpoint| endpoint.online())?;
+        let named = device_id.and_then(|id| endpoint.devices.as_array()?.iter().find(|device| device["id"] == id && device["enabled"] != false));
+        let mut output = endpoint.preferred_output(endpoint_id)?;
+        if let Some(device) = named {
+            output.device_id = device["id"].as_str()?.to_owned();
+            output.device_name = device["name"].as_str().unwrap_or(&endpoint.name).to_owned();
+        }
+        Some(output)
     }
 
     /// Resolves at the next playback report (or at once, if one came since the last wait).
@@ -481,27 +554,28 @@ impl Endpoints {
         self.endpoints.lock().await.get(endpoint_id).is_some_and(Endpoint::online)
     }
 
-    /// The output of the app that came online most recently, other than on `taken` computers:
-    /// its chosen device, else its default, else its first.
+    /// The output of the app that came online most recently, other than on `taken` computers.
+    /// Never a friend's: the owner's music doesn't move there by itself.
     pub async fn newest_output(&self, taken: &[String]) -> Option<crate::session::Output> {
+        let endpoints = self.endpoints.lock().await;
+        endpoints.iter()
+            .filter(|(id, endpoint)| endpoint.online() && !taken.contains(id) && self.friend(id).is_none())
+            .filter_map(|(id, endpoint)| Some((endpoint.arrived, endpoint.preferred_output(id)?)))
+            .max_by_key(|(arrived, _)| *arrived)
+            .map(|(_, output)| output)
+    }
+
+    /// The device that came online last, if only just, other than `taken` ones, and when.
+    pub async fn arrival(&self, taken: &[String]) -> Option<(crate::session::Output, f64)> {
+        let now = crate::session::server_time_ms();
         let endpoints = self.endpoints.lock().await;
         endpoints.iter()
             .filter(|(id, endpoint)| endpoint.online() && !taken.contains(id))
             .filter_map(|(id, endpoint)| {
-                let devices: Vec<&Value> = endpoint.devices.as_array()?.iter()
-                    .filter(|device| device["enabled"] != false && device["id"].is_string()).collect();
-                let device = devices.iter().find(|device| device["id"] == endpoint.selected_device_id)
-                    .or_else(|| devices.iter().find(|device| device["isDefault"] == true))
-                    .or_else(|| devices.first())?;
-                Some((endpoint.arrived, crate::session::Output {
-                    endpoint_id: id.clone(),
-                    device_id: device["id"].as_str()?.to_owned(),
-                    endpoint_name: endpoint.name.clone(),
-                    device_name: device["name"].as_str().unwrap_or(&endpoint.name).to_owned(),
-                }))
+                let at = endpoint.announced_ms.filter(|at| now - at < ARRIVAL_SHOWN_MS)?;
+                Some((endpoint.preferred_output(id)?, at))
             })
-            .max_by_key(|(arrived, _)| *arrived)
-            .map(|(_, output)| output)
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
     }
 
     pub async fn name(&self, endpoint_id: &str) -> Option<String> {
@@ -540,7 +614,7 @@ mod tests {
     }
 
     fn local() -> Extension<Caller> {
-        Extension(Caller { client_id: None })
+        Extension(Caller::default())
     }
 
     fn report(status: Value) -> Json<Presence> {
@@ -560,7 +634,7 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(100), call).await.unwrap().unwrap().is_err());
         assert!(!endpoints.online("pc-1").await);
         assert!(endpoints.status("pc-1").await.is_none());
-        assert!(list(State(endpoints.clone())).await.0.is_empty());
+        assert!(list(State(endpoints.clone()), local()).await.0.is_empty());
         assert_eq!(presence(State(endpoints.clone()), local(), Path("pc-1".into()), first()).await.status(), StatusCode::CONFLICT);
         assert_eq!(collect(State(endpoints.clone()), local(), Path("pc-1".into()), Query(CollectQuery { wait: Some(0) })).await.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(endpoints.endpoints.lock().await["pc-1"].queue.is_empty());
@@ -570,7 +644,7 @@ mod tests {
     async fn departure_is_owned_by_the_paired_client_and_current_instance() {
         let endpoints = Shared::default();
         presence(State(endpoints.clone()), local(), Path("pc-1".into()), Json(Presence { instance_id: "first".into(), ..report(json!({})).0 })).await;
-        let stranger = Extension(Caller { client_id: Some("pc-2".into()) });
+        let stranger = Extension(Caller { client_id: Some("pc-2".into()), friend: None });
         assert_eq!(departure(State(endpoints.clone()), stranger, Path("pc-1".into()), Json(Departure { instance_id: "first".into() })).await.status(), StatusCode::FORBIDDEN);
         assert!(endpoints.online("pc-1").await);
         departure(State(endpoints.clone()), local(), Path("pc-1".into()), Json(Departure { instance_id: "first".into() })).await;
@@ -631,7 +705,7 @@ mod tests {
         let sender = tokio::spawn({
             let endpoints = endpoints.clone();
             async move {
-                body(command(State(endpoints), Path("pc-1".into()), Json(CommandRequest { command: "set_output_settings".into(), args: json!({ "outputId": "d1", "change": { "enabled": true } }) })).await).await
+                body(command(State(endpoints), local(), Path("pc-1".into()), Json(CommandRequest { command: "set_output_settings".into(), args: json!({ "outputId": "d1", "change": { "enabled": true } }) })).await).await
             }
         });
         let (_, work) = body(collect(State(endpoints.clone()), local(), Path("pc-1".into()), Query(CollectQuery { wait: Some(2) })).await).await;
@@ -652,7 +726,7 @@ mod tests {
             let endpoints = endpoints.clone();
             let args = args.clone();
             async move {
-                body(command(State(endpoints), Path("pc-1".into()), Json(CommandRequest { command: "warm_native_audio".into(), args })).await).await
+                body(command(State(endpoints), local(), Path("pc-1".into()), Json(CommandRequest { command: "warm_native_audio".into(), args })).await).await
             }
         });
         let (_, work) = body(collect(State(endpoints.clone()), local(), Path("pc-1".into()), Query(CollectQuery { wait: Some(2) })).await).await;
@@ -666,14 +740,14 @@ mod tests {
     async fn status_comes_from_the_last_report_and_unknown_commands_are_refused() {
         let endpoints = Shared::default();
         presence(State(endpoints.clone()), local(), Path("pc-1".into()), report(json!({ "isPlaying": true }))).await;
-        let (status, value) = body(command(State(endpoints.clone()), Path("pc-1".into()), Json(CommandRequest { command: "native_audio_status".into(), args: Value::Null })).await).await;
+        let (status, value) = body(command(State(endpoints.clone()), local(), Path("pc-1".into()), Json(CommandRequest { command: "native_audio_status".into(), args: Value::Null })).await).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["isPlaying"], true);
-        let (status, _) = body(command(State(endpoints.clone()), Path("pc-1".into()), Json(CommandRequest { command: "load_native_audio".into(), args: Value::Null })).await).await;
+        let (status, _) = body(command(State(endpoints.clone()), local(), Path("pc-1".into()), Json(CommandRequest { command: "load_native_audio".into(), args: Value::Null })).await).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "Only the core may direct playback");
-        let (status, _) = body(command(State(endpoints.clone()), Path("pc-1".into()), Json(CommandRequest { command: "export_playlist_csv".into(), args: Value::Null })).await).await;
+        let (status, _) = body(command(State(endpoints.clone()), local(), Path("pc-1".into()), Json(CommandRequest { command: "export_playlist_csv".into(), args: Value::Null })).await).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let (status, _) = body(command(State(endpoints), Path("other".into()), Json(CommandRequest { command: "native_audio_settings".into(), args: Value::Null })).await).await;
+        let (status, _) = body(command(State(endpoints), local(), Path("other".into()), Json(CommandRequest { command: "native_audio_settings".into(), args: Value::Null })).await).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
@@ -681,7 +755,7 @@ mod tests {
     async fn the_list_shows_online_endpoints_with_their_outputs() {
         let endpoints = Shared::default();
         presence(State(endpoints.clone()), local(), Path("pc-1".into()), report(json!({}))).await;
-        let Json(list) = list(State(endpoints)).await;
+        let Json(list) = list(State(endpoints), local()).await;
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].name, "Desk");
         assert_eq!(list[0].devices[0]["name"], "Speakers");
