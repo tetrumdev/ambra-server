@@ -4281,7 +4281,10 @@ mod driver_tests {
         let _directory = sam_arrives(&h).await;
         command_from(&h, "sam", json!({ "action": "play" })).await;
         h.post("/api/endpoints/desk/departure", json!({ "instanceId": "first-process" })).await;
-        eventually!("the pause", !h.core.transport().playing);
+        // Sam's phone answers nothing here, so a command to it may hold the pause up for `COMMAND_TIMEOUT` (15 s).
+        tokio::time::timeout(Duration::from_secs(25), async {
+            while h.core.transport().playing { tokio::time::sleep(Duration::from_millis(50)).await; }
+        }).await.expect("the pause");
         assert_eq!(playing_on(&h), ["desk", "sam"]);
     }
 
