@@ -109,3 +109,4 @@ GEMINI.md
 /mobile/modules/ambra-network/android/src/main/cpp/rust/
 /vendor/*/target/
 /vendor/*/Cargo.lock
+__pycache__/

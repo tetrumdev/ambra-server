@@ -32,19 +32,33 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
+      # A tag moved to a commit with only tests changed reuses what it built before.
+      - id: key
+        shell: bash
+        run: echo "key=$(python scripts/build-key.py)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: built
+        if: github.ref_type == 'tag'
+        with:
+          path: ambra-server-${{ matrix.target }}${{ matrix.suffix }}
+          key: built-${{ matrix.target }}-${{ steps.key.outputs.key }}
       - uses: actions/setup-go@v5
+        if: steps.built.outputs.cache-hit != 'true'
         with:
           go-version: '1.27.4'
           cache-dependency-path: crates/ambra-net/tailcat/go.sum
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.built.outputs.cache-hit != 'true'
         with:
           targets: ${{ matrix.target }}
       - uses: swatinem/rust-cache@v2
+        if: steps.built.outputs.cache-hit != 'true'
         with:
           workspaces: server
           key: ${{ matrix.target }}
           cache-on-failure: true
       - name: Build
+        if: steps.built.outputs.cache-hit != 'true'
         shell: bash
         run: |
           cargo build --manifest-path server/Cargo.toml --locked --release --bin ambra --target ${{ matrix.target }}
