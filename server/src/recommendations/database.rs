@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, io::Read, path::Path};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    io::Read,
+    path::Path,
+    sync::Arc,
+};
 
 use rusqlite::{Connection, OpenFlags, params};
 use sha2::{Digest, Sha256};
@@ -16,6 +22,15 @@ pub fn normalize(name: &str) -> String {
         .join(" ")
 }
 
+/// A song's title without its version: "Song (2011 Remaster)" and "Song - Live" are one song.
+pub fn song_title(title: &str) -> String {
+    let end = [" (", " - "]
+        .iter()
+        .filter_map(|mark| title.find(mark))
+        .min();
+    normalize(&title[..end.unwrap_or(title.len())])
+}
+
 #[derive(Clone, Debug)]
 pub struct Artist {
     pub id: i64,
@@ -25,8 +40,13 @@ pub struct Artist {
     pub unambiguous_name: bool,
 }
 
+/// Canonical name, genre count, whether any catalog ID is known, and the Wikidata number.
+type Profile = (Arc<str>, f64, bool, f64);
+
 pub struct Database {
     connection: Connection,
+    /// Every mix scores much the same artists; `forget_profiles` drops them after the last.
+    profiles: RefCell<HashMap<i64, Profile>>,
     pub artist_count: f64,
 }
 
@@ -106,6 +126,7 @@ impl Database {
             as f64;
         Ok(Self {
             connection,
+            profiles: RefCell::default(),
             artist_count,
         })
     }
@@ -199,11 +220,20 @@ impl Database {
             .collect()
     }
 
-    /// Canonical name and genre count, for scoring every candidate cheaply.
-    pub fn artist_profile(&self, artist: i64) -> rusqlite::Result<(String, f64)> {
-        self.connection
-            .prepare_cached("SELECT name,(SELECT count(*) FROM artist_genres WHERE artist_id=?1) FROM artists WHERE id=?1")?
-            .query_row([artist], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as f64)))
+    /// For scoring every candidate cheaply.
+    pub fn artist_profile(&self, artist: i64) -> rusqlite::Result<Profile> {
+        if let Some(profile) = self.profiles.borrow().get(&artist) {
+            return Ok(profile.clone());
+        }
+        let profile: Profile = self.connection
+            .prepare_cached("SELECT name,(SELECT count(*) FROM artist_genres WHERE artist_id=?1),EXISTS(SELECT 1 FROM artist_provider_ids WHERE artist_id=?1),wikidata_id FROM artists WHERE id=?1")?
+            .query_row([artist], |r| Ok((r.get::<_, String>(0)?.into(), r.get::<_, i64>(1)? as f64, r.get(2)?, r.get::<_, i64>(3)? as f64)))?;
+        self.profiles.borrow_mut().insert(artist, profile.clone());
+        Ok(profile)
+    }
+
+    pub fn forget_profiles(&self) {
+        self.profiles.take();
     }
 
     pub fn genre(&self, name: &str) -> rusqlite::Result<Option<i64>> {
@@ -237,6 +267,13 @@ impl Database {
     ) -> rusqlite::Result<Vec<i64>> {
         self.connection.prepare_cached("SELECT artist_id FROM artist_genres WHERE genre_id=? ORDER BY artist_id LIMIT ? OFFSET ?")?
             .query_map(params![genre, limit as i64, offset as i64], |r| r.get(0))?.collect()
+    }
+
+    pub fn genre_members(&self, genre: i64) -> rusqlite::Result<BTreeSet<i64>> {
+        self.connection
+            .prepare_cached("SELECT artist_id FROM artist_genres WHERE genre_id=?")?
+            .query_map([genre], |r| r.get(0))?
+            .collect()
     }
 
     pub fn artist(&self, id: i64) -> rusqlite::Result<Artist> {

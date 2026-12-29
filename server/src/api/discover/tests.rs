@@ -120,6 +120,12 @@ fn recording_deduplication_crosses_provider_boundaries() {
             .iter()
             .any(|key| track_keys(&b).contains(key))
     );
+    let remaster = json!({"globalId":"qobuz:5","name":"Song (2011 Remaster)","artist":"Artist"});
+    assert!(
+        track_keys(&a)
+            .iter()
+            .any(|key| track_keys(&remaster).contains(key))
+    );
     let c = json!({"globalId":"local:3","name":"Song","artist":"Artist"});
     let d = json!({"id":"tidal:4","title":"Song","primaryArtist":{"name":"Artist"}});
     assert!(
@@ -140,8 +146,13 @@ async fn disconnect_invalidates_success_negative_and_error_caches() {
     {
         let mut cache = discover.cache.lock().await;
         cache.result = Some(CachedResult {
-            key: "key".into(),
+            key: Key {
+                day: 1,
+                epoch: 0,
+                providers: vec![],
+            },
             when: Instant::now(),
+            ttl: RESULT_TTL,
             response: DiscoverResponse::empty("ready"),
         });
         cache.matches.insert(
@@ -174,11 +185,8 @@ async fn disconnect_invalidates_success_negative_and_error_caches() {
     assert_eq!(discover.epoch.load(Ordering::SeqCst), 1);
 }
 
-fn candidate(id: i64) -> Candidate {
-    Candidate {
-        artist: Artist { id, ..artist() },
-        reason: "Because you listen to Jazz".into(),
-    }
+fn candidate(id: i64) -> Artist {
+    Artist { id, ..artist() }
 }
 
 #[tokio::test]
@@ -347,15 +355,12 @@ pub(in crate::api) fn state(directory: &std::path::Path) -> AppState {
     }
 }
 fn local_track(name: &str, id: &str) -> Value {
-    json!({"globalId":format!("local:{id}"),"providerTrackId":format!("{id}.flac"),"provider":"local","name":"Song","artist":name,"album":"Album",
+    json!({"globalId":format!("local:{id}"),"providerTrackId":format!("{id}.flac"),"provider":"local","name":format!("Song {id}"),"artist":name,"album":"Album",
         "audio":format!("/api/music/local/files/{id}.flac"),"cover":"/white.svg","playbackKind":"direct","durationSeconds":180,"artists":[{"name":name,"providerId":""}],"albumArtists":[]})
 }
 async fn settled(state: &AppState) {
     tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if !state.discover.cache.lock().await.running {
-                break;
-            }
+        while state.discover.cache.lock().await.running {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -364,80 +369,76 @@ async fn settled(state: &AppState) {
 }
 
 #[tokio::test]
-async fn synchronized_history_to_playable_local_track_is_single_flight_and_refreshes_on_relevant_changes()
- {
+async fn synchronized_history_becomes_mixes_that_stay_put_while_listening() {
     let directory = std::env::temp_dir().join(format!(
         "ambra-discover-{}",
         crate::server_config::random_hex(8)
     ));
     let state = state(&directory);
     *state.discover.database.lock().unwrap() = Some(crate::recommendations::tests::fixture());
-    let favorite = local_track("Favorite", "favorite");
-    let discovery = local_track("New niche", "new");
-    let history =
-        json!({"version":1,"entries":[{"track":favorite,"lastPlayedAt":now(),"playCount":20}]});
-    state
-        .user_state
-        .update("ambra.listening-history.v1", move |_| {
-            Ok((Some(history.to_string()), ()))
-        })
-        .await
-        .unwrap();
+    let play = |plays: u64, played_once: &str| {
+        let mut entries = (0..7)
+            .map(|i| json!({"track":local_track("Favorite", &format!("own{i}")),"lastPlayedAt":now(),"playCount":plays}))
+            .collect::<Vec<_>>();
+        entries.push(json!({"track":local_track("Other favorite", played_once),"lastPlayedAt":now(),"playCount":1}));
+        json!({"version":1,"entries":entries}).to_string()
+    };
+    let write = |value: String| {
+        state
+            .user_state
+            .update("ambra.listening-history.v1", move |_| Ok((Some(value), ())))
+    };
+    write(play(20, "once")).await.unwrap();
     std::fs::create_dir_all(directory.join("local-music")).unwrap();
+    // "New niche" shares a genre with the favorite; "New jazz" only with the artist played once.
+    let library = (0..3)
+        .flat_map(|i| {
+            [
+                ("New niche", format!("niche{i}")),
+                ("New jazz", format!("jazz{i}")),
+            ]
+        })
+        .map(|(name, id)| (format!("local:{id}"), local_track(name, &id)))
+        .collect::<BTreeMap<_, _>>();
     std::fs::write(
         directory.join("local-music/library.json"),
-        json!({"local:new":discovery}).to_string(),
+        serde_json::to_vec(&library).unwrap(),
     )
     .unwrap();
-    std::fs::write(directory.join("local-music/new.flac"), b"test fixture").unwrap();
-    let input = inputs(&state).await.unwrap();
-    let key = input.key.clone();
-    let (locked, ready) = tokio::sync::oneshot::channel();
-    let (release, released) = tokio::sync::oneshot::channel();
-    let database = state.discover.database.clone();
-    let blocker = tokio::task::spawn_blocking(move || {
-        let _guard = database.lock().unwrap();
-        locked.send(()).unwrap();
-        released.blocking_recv().unwrap();
-    });
-    ready.await.unwrap();
-    assert_eq!(request(state.clone(), input).await.status, "loading");
-    assert_eq!(
-        request(state.clone(), inputs(&state).await.unwrap())
-            .await
-            .status,
-        "loading"
-    );
-    assert!(state.discover.cache.lock().await.running);
-    release.send(()).unwrap();
-    blocker.await.unwrap();
+
+    assert_eq!(request(&state).await.status, "loading");
     settled(&state).await;
-    let ready = request(state.clone(), inputs(&state).await.unwrap()).await;
+    let ready = request(&state).await;
     assert_eq!(ready.status, "ready");
-    assert_eq!(ready.tracks.len(), 1);
-    assert_eq!(ready.tracks[0]["globalId"], "local:new");
-    assert_eq!(ready.tracks[0]["audio"], "/api/music/local/files/new.flac");
-    assert_eq!(ready.reasons["local:new"], "Because you listen to Shoegaze");
-    state
-        .user_state
-        .update("ambra.ui-preferences.v1", |_| Ok((Some("{}".into()), ())))
+    let [mix] = &ready.mixes[..] else {
+        panic!("{:?}", ready.mixes)
+    };
+    assert_eq!(
+        (mix.title.as_str(), mix.detail.as_str()),
+        ("Favorite Mix", "New niche")
+    );
+    let ids = mix.tracks.iter().filter_map(track_id).collect::<Vec<_>>();
+    assert_eq!(ids.len(), 8); // six of its own, two new
+    assert_eq!(
+        ids.iter()
+            .filter(|id| id.starts_with("local:niche"))
+            .count(),
+        2
+    );
+    assert!(serde_json::to_value(mix).unwrap().get("tracks").is_none());
+
+    // A play neither reshuffles today's mixes nor starts another job.
+    write(play(21, "another")).await.unwrap();
+    assert_eq!(request(&state).await.status, "ready");
+    let opened = tracks(State(state.clone()), Path(mix.id.clone()))
         .await
         .unwrap();
-    assert_eq!(inputs(&state).await.unwrap().key, key);
-    let cached = request(state.clone(), inputs(&state).await.unwrap()).await;
-    assert_eq!(cached.generated_at, ready.generated_at);
-    assert!(!state.discover.cache.lock().await.running);
-    let history = json!({"version":1,"entries":[{"track":local_track("New niche","new"),"lastPlayedAt":now(),"playCount":1}]});
-    state
-        .user_state
-        .update("ambra.listening-history.v1", move |_| {
-            Ok((Some(history.to_string()), ()))
-        })
-        .await
-        .unwrap();
-    let refreshing = request(state.clone(), inputs(&state).await.unwrap()).await;
-    assert!(refreshing.tracks.is_empty());
-    settled(&state).await;
+    assert_eq!(opened.0, mix.tracks);
+    assert!(
+        tracks(State(state.clone()), Path("artist-99".into()))
+            .await
+            .is_err()
+    );
     drop(state);
     std::fs::remove_dir_all(directory).unwrap();
 }

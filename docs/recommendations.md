@@ -1,11 +1,11 @@
-# Local Discover recommendations
+# Local mixes
 
-AMBRA's Rust server owns Discover. It reads the existing synchronized
-`ambra.listening-history.v1` state, follows explicit artist/genre relationships in
-bundled SQLite metadata, ranks artists, and resolves ordinary playable tracks
-through the existing music providers. Desktop clients only fetch and display the
-results. Discover is the final horizontal row on Home and uses the existing song
-cards, artwork loader, playback menu, queue, and playback resolver.
+AMBRA's Rust server makes the mixes in Home's "Made for you" row. It reads the
+synchronized `ambra.listening-history.v1` state, weighs artists and genres by time
+actually listened, follows explicit artist/genre relationships in bundled SQLite
+metadata, and finds playable tracks through the existing music providers. Clients
+only fetch and display the results. A mix opens like a service's mix, as a
+read-only playlist that can be played, queued, duplicated, and downloaded.
 
 There are no artist vectors, nearest-neighbor searches, precomputed neighbor
 lists, collaborative filtering, user comparisons, machine learning, personalized
@@ -140,121 +140,100 @@ process-wide extraction lock prevents races between readers. Startup never waits
 for extraction, ranking, or catalogs. Private listening state stays in its
 existing server data directory; the recommendation database is immutable.
 
-## Taste and deterministic ranking
+## Taste and mixes
 
-Constants live beside the relevant Rust calculation rather than being scattered
-through UI code. They can be tuned in later releases without changing playback
-or user state.
+Constants live beside the calculation they tune.
 
-1. For every listening entry, use its existing play count (default 1) and latest
-   timestamp. Split collaborative artist credits evenly. Aggregate artist plays
-   and their play-weighted recency.
-2. Recency is `0.35 + 0.65 / (1 + age_days / 45)`. Artist preference is
-   `ln(1 + total_plays) * mean_recency`. Logarithmic growth prevents one very
-   frequently played artist from overwhelming all other interests.
-3. Use up to 128 strongest artist seeds. Distribute each seed's weight across
-   its explicit genres, divided by the square root of its genre count. Retain
-   all recognized played artists for discovery penalties, including non-seeds.
-   Listening history matches a name that is unique among retained artists even
-   when MusicBrainz knows an unretained homonym; catalog resolution stays strict.
-4. If an artist cannot be matched safely, existing track/album genre names can
-   supply fallback signals. Normalize and deduplicate those names, accept only
-   known genre aliases, and apply the same repetition/recency normalization.
-   Provider genres supplement missing identity metadata rather than doubling
-   every already-matched artist's signal.
-5. Keep the strongest 16 genres and normalize their weights. Follow explicit
-   one-hop parent/child edges at weight **0.20**. Limit expansion to the 12
-   populated adjacent genres with greatest coverage per source genre.
-6. Query artists attached to these genres. Specificity multiplies contributions
-   by `ln(1 + artist_count / genre_artist_count)`. Broad genres therefore carry
-   less information. Shared genre combinations add **0.18** per additional
-   matching genre, capped at four additional genres. Each candidate's total is
-   divided by the square root of its own genre count (cosine-style length
-   normalization), so artists with many broad tags cannot outrank close matches.
-   Candidates whose canonical name uses a writing system the listener never
-   plays keep only **10%** weight, rising with that script's share of listening
-   (`0.1 + 0.9 * sqrt(share / top_share)`). This stops same-genre scenes in other
-   languages from dominating.
-7. New artists retain weight 1. Saved playlist artists receive **0.25**.
-   Already-played artists receive **0.15 / (1 + artist_preference)**. Existing
-   streaming library track IDs and played/saved recordings are excluded during
-   track resolution.
-8. A stable integer mixer uses artist ID and UTC day to add up to **25%**
-   rotation among strong candidates. Broad genres use a daily rotating indexed
-   window of at most **4,096** artists; niche genres are exhaustive. No
-   precomputed artist-neighbor lists exist.
-9. Select up to **24** artists greedily, dividing each score by
-   `1 + 0.60 * selected_count_for_dominant_genre`. This promotes genre variety.
-   Resolve at most one recording per artist and return at most **12** tracks.
-   Recording selection also uses a stable daily track-ID hash.
+**Taste** (`taste.rs`) comes from listening history alone:
 
-Opening Home does not randomly shuffle the row. Identical server history,
-saved state, provider sessions, metadata, and day yield the same ranking.
-Listening changes may legitimately change it during that day. Reasons name
-actual seed genres; hierarchy-derived results name the source genre.
+1. A song played once and never again shapes nothing. Its artists only stop
+   counting as new. Playlists and the saved library shape nothing either; their
+   songs are just not offered as new ones.
+2. A song's weight is the time it was heard. The history keeps when each play
+   started, so a play ran until the next one started, at most the song's length. A
+   play left before its half is a skip and counts for nothing, here and in rule 1.
+   Each play is weighted by its own age: `0.35 + 0.65 / (1 + age_days / 45)`. Plays
+   from before their times were kept count in full, at the 0.35 floor.
+3. Collaborative credits split a song's weight. An artist's weight is the sum. A
+   name unique among retained artists counts even when MusicBrainz knows an
+   unretained homonym; catalog resolution stays strict.
+4. Each artist gives its genres `sqrt(weight / genre_count)`, so one artist cannot
+   decide every genre. When no artist is identified, the track's own genre names
+   stand in. The strongest 16 genres are kept and normalized.
+
+**Mixes** (`mixes.rs`), at most nine a day:
+
+* **Discovery Mix**: only new songs, from up to 24 artists ranked against the
+  whole taste.
+* **Artist mixes** for the four artists listened to longest: their most played
+  songs, songs by related artists already played (genre cosine of at least 0.3),
+  more of the artist's own songs, and up to 10 new artists ranked against the
+  artist's genres.
+* **Genre mixes** for up to four genres, by taste weight times specificity. Each
+  needs two played artists, and is skipped when it shares over 60% of them with a
+  genre already chosen.
+
+A new artist is in one mix only; Discovery Mix chooses last. New songs come from the
+five best known an artist has in the catalog, which is the order it lists them in.
+A mix with fewer than eight songs is dropped. Versions of one song ("Song (2011
+Remaster)", "Song - Live") count as the same song.
+
+**Ranking** (`ranking.rs`) of new artists:
+
+1. Explicit one-hop parent/child genres join at weight 0.20, at most 12 each.
+2. Specificity multiplies contributions by `ln(1 + artist_count / genre_artist_count)`.
+   Each further matching genre adds 0.18, up to four. The total is divided by the
+   square root of the candidate's own genre count.
+3. Artists already heard keep 15%. Artists with no known catalog ID keep 40%: they
+   are mostly obscure and harder to look up safely. Names in a writing system the
+   listener never plays keep 10%, rising with its share of listening. The score is
+   divided by `1 + wikidata_number / 1,000,000`: better known artists were entered
+   first, and it is the only sign of popularity in the CC0 data.
+4. A stable integer mixer adds up to 25% daily rotation, different for each mix.
+   Genres over 4,096 artists use a rotating indexed window.
+5. Artists are picked greedily, divided by `1 + 0.60 * already_picked_from_genre`.
 
 ## Catalog resolution, refresh, and failure behavior
 
-`server/src/api/discover.rs` adapts ranked artists to existing catalog search and
-metadata-loading code. No new streaming path or provider credentials reach the
-client. Spotify metadata resolution retains existing market/playability checks;
-TIDAL and Qobuz retain their existing availability filtering. Playback uses
-normal AMBRA track identities and the existing provider playback endpoints.
+`server/src/api/discover.rs` looks the planned artists up with existing catalog
+search and metadata code, starting with the service listened to most. No new
+streaming path or provider credentials reach the client.
 
 Stable catalog IDs take precedence. Without IDs, both the local alias lookup and
 the catalog result must be unambiguous: exact normalized canonical/alias names,
 a nonempty catalog artist ID, and only one matching artist identity on the
 search page. Names known to collide anywhere in the scanned MusicBrainz core
 are rejected. Diacritics and word boundaries are preserved; there is no fuzzy
-artist matching. Locally imported, unplayed tracks from validated artists can
-resolve immediately before searching connected services.
+artist matching. Imported, unplayed tracks are used before searching a service.
 
-Each generation spends at most **24 catalog searches**, with at most **2 artist
-resolutions** concurrently and at most **8 tracks per search page**. Existing
-provider internals bound metadata concurrency and reuse their own caches. The
-search endpoint's seven-second timeout is retained; Discover adds an
-eight-second lookup timeout and a 100-second generation deadline.
+Each generation spends at most **160 catalog searches**, **3** at a time, with
+**8 tracks per page**, an eight-second lookup timeout, and a 180-second deadline.
+Artist matches cache for 24 hours and negative results for 6. The cache holds at
+most 512 matches. Provider failures back off exponentially from 60 seconds to 30
+minutes; rate limits get at least 5 minutes. Stale matches can survive outages for
+up to seven days.
 
-A single background generation serves concurrent Home requests and continues
-when a client navigates away. Successful artist/provider matches cache for 24
-hours; validated negative results cache for 6 hours. The cache holds at most 512
-matches. Provider failures back off exponentially from 60 seconds to 30 minutes;
-recognizable rate-limit failures receive at least 5 minutes. Failed requests do
-not poison the negative-result cache. Safe stale matches can survive outages
-for up to seven days. These caches are bounded, process-local server caches and
-reset on restart; user listening history remains persistent and synchronized.
+Mixes are made once per UTC day, for the connected services. A play does not
+remake them, so a mix never changes while it is being listened to. If a service
+failed along the way they are tried again after an hour, and after a minute when
+nothing could be made. The previous mixes stay up meanwhile. Sign-in and sign-out
+clear matches and mixes. Everything is process-local: a server restart makes the
+day's mixes again, from the history as it is then.
 
-Results cache for one hour, keyed by history, playlist state, streaming library
-IDs, local catalog contents, UTC day, connected services, and session epoch.
-Unrelated queue-position or UI-state writes do not invalidate them. Sign-in and
-sign-out invalidate provider matches/results, and old in-flight sessions cannot
-commit afterward. Played/saved tracks are removed from stale results while new
-results generate. Errors retry after one minute. Recording deduplication checks
-provider identity, ISRC, and normalized title/artist, including catalogs missing
-an ISRC.
-
-The desktop hook debounces history changes, normally refreshes at most once a
-minute, polls active jobs every two seconds, and refreshes on provider changes,
-focus, online events, and server reconnection. Abort controllers and sequence
-checks reject responses from old requests or unmounted views. Existing server
-URL/token helpers preserve remote pairing and media rebasing. Loading/status
-text uses a live region; cards retain horizontal scrolling, reduced-motion
-behavior, and keyboard navigation. Playback menu items are native buttons with
-focus restoration, arrow navigation, and Escape support.
+Clients poll every two seconds while mixes are being made. Opening a mix that is
+not ready waits up to 45 seconds for it.
 
 ## API and privacy
 
-`GET /api/recommendations/discover?limit=12` is read-only. Limits clamp to 1–12.
-Responses contain `tracks`, `reasons` keyed by track ID, `generatedAt` in Unix
-milliseconds, `status`, and optional `refreshAfterMs`. Track metadata uses the
-existing provider contract, or existing imported local-track objects, and the
-client converts it through the normal playback abstraction.
+* `GET /api/recommendations/mixes`: `mixes` (`id`, `title`, `detail`,
+  `albumImageUrls`), `status`, and optional `refreshAfterMs`.
+* `GET /api/recommendations/mixes/{id}`: the mix's songs. Songs from history are
+  the client's own saved tracks; new ones use the provider track contract.
 
 Statuses are `loading`, `ready`, `insufficientHistory`, `noProviders`, `noMatches`,
-`providerUnavailable`, `databaseUnavailable`, and `stateUnavailable`. Empty
-history produces an honest empty result. Errors affect only Discover. Cached
-playable tracks remain visible when safe. Responses use `Cache-Control:
-no-store` and remain inside the existing access-policy/CORS middleware.
+`providerUnavailable`, `databaseUnavailable`, and `stateUnavailable`. Responses
+use `Cache-Control: no-store` for the list and stay inside the existing
+access-policy/CORS middleware.
 
 The taste profile, ranking, SQLite database, and synchronized history remain on
 the listener's AMBRA server, whether local or remote from the desktop. Ordinary
@@ -265,28 +244,21 @@ service, recurring license fee, or runtime Wikidata/MusicBrainz request.
 
 ## Validation and limitations
 
-Rust tests cover read-only/versioned databases, real bundled coverage, indexed
-lookups, stable and ambiguous IDs, aliases, missing databases, taste weights,
-specificity, hierarchy, combinations, discovery penalties, diversity, rotation,
-fallback genres, provider identity checks, unavailable tracks, deduplication,
-positive/negative caches, outages/backoff, hard lookup budgets, sign-out races,
-and a synchronized-history-to-playable-local-track vertical integration.
-Frontend tests cover API conversion/media rebasing, cancellation, Home row
-order, loading/empty states, artwork/metadata cards, every playback/queue action,
-keyboard menus, reconnects, and stale responses. Build tests use deterministic
-fixtures and require no external datasets or credentials.
+Rust tests cover the database, identity matching, taste weights, songs played
+once, ranking, mix planning, provider matching, caches, outages, lookup budgets,
+sign-out races, and synchronized history becoming mixes. Frontend tests cover API
+conversion/media rebasing, cancellation, Home row order, loading/empty states,
+opening a mix, reconnects, and stale responses.
 
 Wikidata genre coverage is incomplete and culturally uneven. Some genres lack
 English labels. Sparse, ambiguous, or missing metadata can produce fewer than
-12 results or an empty row. Global MusicBrainz collision checks can reject
+a full set of mixes. Global MusicBrainz collision checks can reject
 legitimate alternate identities conservatively. Catalog search covers only its
 first eight tracks; services may contain homonyms absent from both source data
 and that page. Stable provider IDs reduce this uncertainty but are incomplete,
 especially for Qobuz. Market rights and catalog availability can change after a
-match was cached. Taste uses existing last-play timestamps, not a fabricated
-full event stream. Saved playlist metadata is usable where synchronized tracks
-exist; the server does not fetch an entire streaming library just to infer
-additional artist signals.
+match was cached. Pausing a song looks like hearing it, and two sessions playing at
+once cut each other's plays short.
 
 Automated provider tests exercise the real adapter and matching/caching boundary
 with fixture transport outcomes. Live, authenticated provider playback still
@@ -297,7 +269,7 @@ credentials or require paid API access.
 
 * Server integration: `server/src/main.rs`, `server/src/api.rs`,
   `server/src/user_state.rs`, `server/Cargo.toml`, `server/Cargo.lock`.
-* Engine: `server/src/recommendations/{mod,database,taste,ranking,tests}.rs`.
+* Engine: `server/src/recommendations/{mod,database,taste,ranking,mixes,tests}.rs`.
   Catalog/background adapter: `server/src/api/discover.rs` and
   `server/src/api/discover/tests.rs`.
 * Bundled data: `server/assets/README.md`, `recommendations-schema.sql`,
@@ -308,11 +280,3 @@ credentials or require paid API access.
   `desktop/tests/discoverApi.test.ts`, `desktop/tests/discoverHome.test.tsx`,
   `desktop/package.json`, `desktop/bun.lock`. Existing Home CSS is reused.
 * Documentation: `README.md` and this document.
-
-Validation on this change: 146 Rust tests, 40 frontend tests, two generator tests,
-strict TypeScript/Vite production build, optimized standalone `cargo install`,
-byte-identical offline corpus regeneration, and an isolated installed-binary
-HTTP smoke check. The smoke check confirms empty-history/no-provider states,
-automatic real bundled database extraction, responsive health requests, and
-foreign-origin rejection. New Rust modules pass rustfmt; repository-wide
-formatting differences and existing Clippy warnings predate this feature.

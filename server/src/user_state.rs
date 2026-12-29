@@ -668,7 +668,10 @@ enum Refused {
 
 fn recent_track_ids(history: Option<&str>, provider: ProviderId) -> Vec<String> {
     let Some(history) = history.and_then(|value| serde_json::from_str::<Value>(value).ok()) else { return Vec::new() };
-    let mut entries: Vec<_> = history["entries"].as_array().into_iter().flatten().filter_map(|entry| {
+    let mut entries: Vec<_> = history["entries"].as_array().into_iter().flatten()
+        // Played once and never again is not a taste.
+        .filter(|entry| entry["playCount"].as_u64().unwrap_or(0) > 1)
+        .filter_map(|entry| {
         let id = entry["track"]["globalId"].as_str()?.strip_prefix(provider.as_str())?.strip_prefix(':')?;
         Some((std::cmp::Reverse(entry["lastPlayedAt"].as_u64()?), id))
     }).collect();
@@ -684,12 +687,13 @@ mod tests {
     #[test]
     fn suggestions_are_seeded_by_one_providers_distinct_plays_in_recent_order() {
         let history = json!({"entries": [
-            {"lastPlayedAt": 3, "track": {"globalId": "qobuz:23"}},
-            {"lastPlayedAt": 2, "track": {"globalId": "qobuz:23"}},
-            {"lastPlayedAt": 1, "track": {"globalId": "qobuz:1"}},
-            {"lastPlayedAt": 6, "track": {"globalId": "tidal:5"}},
-            {"lastPlayedAt": 5, "track": {"globalId": "qobuz:14"}},
-            {"lastPlayedAt": 7, "track": {"globalId": "qobuz-other:7"}}
+            {"playCount": 2, "lastPlayedAt": 3, "track": {"globalId": "qobuz:23"}},
+            {"playCount": 2, "lastPlayedAt": 2, "track": {"globalId": "qobuz:23"}},
+            {"playCount": 2, "lastPlayedAt": 1, "track": {"globalId": "qobuz:1"}},
+            {"playCount": 2, "lastPlayedAt": 6, "track": {"globalId": "tidal:5"}},
+            {"playCount": 2, "lastPlayedAt": 5, "track": {"globalId": "qobuz:14"}},
+            {"playCount": 2, "lastPlayedAt": 7, "track": {"globalId": "qobuz-other:7"}},
+            {"playCount": 1, "lastPlayedAt": 8, "track": {"globalId": "qobuz:9"}}
         ]}).to_string();
         assert_eq!(recent_track_ids(Some(&history), crate::QOBUZ), ["14", "23", "1"]);
         assert!(recent_track_ids(None, crate::QOBUZ).is_empty());

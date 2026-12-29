@@ -7,15 +7,26 @@ use super::database::Database;
 pub const DAY_MS: u64 = 86_400_000;
 const RECENCY_DAYS: f64 = 45.0;
 const OLD_PLAY_WEIGHT: f64 = 0.35;
-const MAX_PROFILE_ARTISTS: usize = 128;
 const MAX_PROFILE_GENRES: usize = 16;
 
+/// A song that was returned to, and how much of the listener's time it holds.
+pub struct Song {
+    pub track: Value,
+    pub artists: Vec<i64>,
+    pub weight: f64,
+}
+
+/// What the listener mainly plays, from listening history alone. Playlists say nothing about
+/// what is actually heard, so they are never read here.
 #[derive(Default)]
 pub struct Taste {
     pub genres: BTreeMap<i64, f64>,
-    pub listened: BTreeMap<i64, f64>,
-    pub saved_artists: BTreeSet<i64>,
-    /// Play weight per writing system of listened artist names, normalized so the largest is 1.
+    /// Recency-weighted seconds listened, for artists with a song that was returned to.
+    pub artists: BTreeMap<i64, f64>,
+    /// Every artist ever played, so one tried once is never offered as new.
+    pub heard: BTreeSet<i64>,
+    pub songs: Vec<Song>,
+    /// Listening per writing system of artist names, normalized so the largest is 1.
     pub scripts: BTreeMap<&'static str, f64>,
 }
 
@@ -59,44 +70,87 @@ fn artists(track: &Value) -> Vec<(&str, &str, Option<&str>)> {
     artists
 }
 
+/// Every play's start, oldest first. The history keeps no play's end: the next start tells it.
+fn starts(history: &Value) -> Vec<u64> {
+    let mut starts = history["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|entry| entry["playedAt"].as_array().into_iter().flatten())
+        .filter_map(Value::as_u64)
+        .collect::<Vec<_>>();
+    starts.sort_unstable();
+    starts
+}
+
+/// Seconds spent on a song, with older plays counting for less, and how many plays that was.
+/// A play left before its half is a skip and counts for nothing. Plays from before their times
+/// were kept count in full, at the floor weight.
+/// shortcut: two sessions playing at once cut each other's plays short, until plays keep their session.
+fn listened(entry: &Value, starts: &[u64], now: u64) -> (f64, u64) {
+    let length = entry["track"]["durationSeconds"].as_f64().unwrap_or(0.0);
+    let last = [entry["lastPlayedAt"].clone()];
+    let times = entry["playedAt"]
+        .as_array()
+        .filter(|times| !times.is_empty())
+        .map_or(&last[..], Vec::as_slice);
+    let untimed = plays(entry).saturating_sub(times.len() as u64);
+    let mut heard = (untimed as f64 * OLD_PLAY_WEIGHT * length, untimed);
+    for time in times {
+        let time = time.as_u64().unwrap_or(0);
+        let seconds = starts
+            .get(starts.partition_point(|&start| start <= time))
+            .map_or(length, |&next| length.min((next - time) as f64 / 1000.0));
+        if seconds * 2.0 < length {
+            continue;
+        }
+        let days = now.saturating_sub(time) as f64 / DAY_MS as f64;
+        heard.0 += seconds
+            * (OLD_PLAY_WEIGHT + (1.0 - OLD_PLAY_WEIGHT) / (1.0 + days / RECENCY_DAYS));
+        heard.1 += 1;
+    }
+    heard
+}
+
+fn plays(entry: &Value) -> u64 {
+    entry["playCount"].as_u64().unwrap_or(1)
+}
+
 impl Taste {
-    pub fn build(
-        db: &Database,
-        history: &Value,
-        saved: &Value,
-        now: u64,
-    ) -> rusqlite::Result<Self> {
+    pub fn build(db: &Database, history: &Value, now: u64) -> rusqlite::Result<Self> {
         let mut taste = Self::default();
-        let mut preferences = BTreeMap::<i64, (f64, f64)>::new();
-        let mut fallback_genres = BTreeMap::<i64, (f64, f64)>::new();
+        let mut fallback_genres = BTreeMap::<i64, f64>::new();
+        let starts = starts(history);
         for entry in history["entries"].as_array().into_iter().flatten() {
             let track = &entry["track"];
-            let plays = entry["playCount"].as_u64().unwrap_or(1).clamp(1, 1_000_000) as f64;
-            let days = now.saturating_sub(entry["lastPlayedAt"].as_u64().unwrap_or(0)) as f64
-                / DAY_MS as f64;
-            let recency = OLD_PLAY_WEIGHT + (1.0 - OLD_PLAY_WEIGHT) / (1.0 + days / RECENCY_DAYS);
             let credits = artists(track);
-            let share = 1.0 / credits.len().max(1) as f64;
-            let mut matched_artist = false;
-            for (name, identity, mbid) in credits {
-                if let Some(script) = script(name) {
-                    *taste.scripts.entry(script).or_default() += plays * share * recency;
-                }
-                if let Some(id) = db.identify_listened(
+            let mut identified = Vec::new();
+            for &(name, identity, mbid) in &credits {
+                identified.extend(db.identify_listened(
                     name,
                     mbid,
                     track["provider"].as_str().unwrap_or(""),
                     identity,
-                )? {
-                    matched_artist = true;
-                    let preference = preferences.entry(id).or_default();
-                    preference.0 += plays * share;
-                    preference.1 += plays * share * recency;
+                )?);
+            }
+            taste.heard.extend(&identified);
+            let (weight, plays) = listened(entry, &starts, now);
+            // Played once and never again is not a taste.
+            if plays < 2 || weight <= 0.0 {
+                continue;
+            }
+            let share = weight / credits.len().max(1) as f64;
+            for (name, ..) in credits {
+                if let Some(script) = script(name) {
+                    *taste.scripts.entry(script).or_default() += share;
                 }
+            }
+            for &id in &identified {
+                *taste.artists.entry(id).or_default() += share;
             }
             // Existing provider/local album genres can fill gaps. These stay in user state,
             // never in the redistributable CC0 database and never sent to a catalog.
-            if !matched_artist {
+            if identified.is_empty() {
                 let mut genres = BTreeSet::new();
                 for genre in track["genres"]
                     .as_array()
@@ -104,49 +158,32 @@ impl Taste {
                     .flatten()
                     .filter_map(Value::as_str)
                 {
-                    if let Some(id) = db.genre(genre)? {
-                        genres.insert(id);
-                    }
+                    genres.extend(db.genre(genre)?);
                 }
-                let share = 1.0 / (genres.len().max(1) as f64).sqrt();
-                for id in genres {
-                    let preference = fallback_genres.entry(id).or_default();
-                    preference.0 += plays * share;
-                    preference.1 += plays * share * recency;
+                for &id in &genres {
+                    *fallback_genres.entry(id).or_default() += weight / genres.len() as f64;
                 }
             }
-        }
-        for track in saved["tracks"].as_array().into_iter().flatten() {
-            for (name, identity, mbid) in artists(track) {
-                if let Some(id) = db.identify_listened(
-                    name,
-                    mbid,
-                    track["provider"].as_str().unwrap_or(""),
-                    identity,
-                )? {
-                    taste.saved_artists.insert(id);
-                }
-            }
+            taste.songs.push(Song {
+                track: track.clone(),
+                artists: identified,
+                weight,
+            });
         }
         let top_script = taste.scripts.values().copied().fold(0.0, f64::max);
         for weight in taste.scripts.values_mut() {
             *weight /= top_script;
         }
-        let mut preferences = preferences
-            .into_iter()
-            .map(|(id, (plays, recent))| (id, plays.ln_1p() * recent / plays))
-            .collect::<Vec<_>>();
-        preferences.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        taste.listened = preferences.iter().copied().collect();
-        for (id, weight) in preferences.into_iter().take(MAX_PROFILE_ARTISTS) {
+        // Square roots keep the order of what is played most without one artist deciding every genre.
+        for (&id, weight) in &taste.artists {
             let genres = db.artist_genres(id)?;
-            let per_genre = weight / (genres.len().max(1) as f64).sqrt();
+            let per_genre = (weight / genres.len().max(1) as f64).sqrt();
             for genre in genres {
                 *taste.genres.entry(genre).or_default() += per_genre;
             }
         }
-        for (id, (plays, recent)) in fallback_genres {
-            *taste.genres.entry(id).or_default() += plays.ln_1p() * recent / plays;
+        for (id, weight) in fallback_genres {
+            *taste.genres.entry(id).or_default() += weight.sqrt();
         }
         let mut genres = taste.genres.into_iter().collect::<Vec<_>>();
         genres.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));

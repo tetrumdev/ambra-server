@@ -286,7 +286,8 @@ pub async fn serve(bind: Option<String>) -> ServerResult<()> {
             .delete(playlists::remove_cover))
         .route("/api/library/tracks", post(add_track))
         .route("/api/library/tracks/remove", post(remove_tracks))
-        .route("/api/recommendations/discover", get(discover::get))
+        .route("/api/recommendations/mixes", get(discover::list))
+        .route("/api/recommendations/mixes/{id}", get(discover::tracks))
         .route("/api/providers/{provider}/recommendations", get(provider_recommendations::list))
         .route("/api/providers/{provider}/recommendations/{id}", get(provider_recommendations::tracks))
         .route("/api/providers/{provider}/recommendations/{id}/artwork", get(provider_recommendations::artwork))
@@ -469,7 +470,7 @@ fn path_needs_providers(path: &str) -> bool {
         && path != "/api/state"
         && path != "/api/lyrics"
         && path != "/api/library/events"
-        && path != "/api/recommendations/discover"
+        && !path.starts_with("/api/recommendations/")
         && !path.starts_with("/api/artwork/")
         // Pairing, settings and other devices' playback never involve a music service.
         && !path.starts_with("/api/server/")
@@ -2488,7 +2489,7 @@ mod startup_gate_tests {
     #[test]
     fn health_and_artwork_answer_while_providers_restore() {
         assert!(!path_needs_providers("/api/health"));
-        assert!(!path_needs_providers("/api/recommendations/discover"));
+        assert!(!path_needs_providers("/api/recommendations/mixes"));
         assert!(!path_needs_providers("/api/artwork/thumbnail"));
         assert!(!path_needs_providers("/api/artwork/palette"));
         assert!(!path_needs_providers("/api/music/local/tracks"));

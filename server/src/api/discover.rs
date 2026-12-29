@@ -1,5 +1,7 @@
-//! Catalog adapter and bounded background lifecycle. Ranking lives in recommendations.
+//! Builds the home mixes in the background: looks planned artists up in the connected catalogs.
+//! What goes in each mix is decided in recommendations.
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::SystemTime,
@@ -8,34 +10,53 @@ use std::{
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::recommendations::{
-    database::{Artist, Database, normalize},
-    ranking::{Candidate, rank, rotation},
+    database::{Artist, Database, normalize, song_title},
+    mixes::{Plan, plan},
+    ranking::text_rotation,
     taste::{DAY_MS, Taste},
 };
 
-const ROW_LIMIT: usize = 12;
-const LOOKUP_BUDGET: usize = 24;
-const RESOLUTION_CONCURRENCY: usize = 2;
+/// Songs a mix needs to be worth a card.
+const MIN_TRACKS: usize = 8;
+const OWN_NEW_SONGS: usize = 4;
+const NEW_SONGS_PER_ARTIST: usize = 2;
+/// Catalogs list an artist's best known songs first; new ones are picked from these.
+const TOP_SONGS: usize = 5;
+const LOOKUP_BUDGET: usize = 160;
+const RESOLUTION_CONCURRENCY: usize = 3;
 const SEARCH_LIMIT: u32 = 8;
 const MATCH_CACHE_LIMIT: usize = 512;
 const RATE_LIMIT_BACKOFF_SECONDS: u64 = 300;
 const MATCH_TTL: Duration = Duration::from_secs(24 * 3600);
 const NEGATIVE_TTL: Duration = Duration::from_secs(6 * 3600);
-const RESULT_TTL: Duration = Duration::from_secs(3600);
+/// Mixes last the day; ones missing artists because a service failed are tried again sooner.
+const RESULT_TTL: Duration = Duration::from_secs(24 * 3600);
+const PARTIAL_TTL: Duration = Duration::from_secs(3600);
 const ERROR_TTL: Duration = Duration::from_secs(60);
 const MAX_STALE: Duration = Duration::from_secs(7 * 24 * 3600);
-const JOB_TIMEOUT: Duration = Duration::from_secs(100);
+const JOB_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long opening a mix waits for one still being made; clients give up at 55 seconds.
+const OPEN_WAIT: Duration = Duration::from_secs(45);
+
+#[derive(Clone, Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Mix {
+    id: String,
+    title: String,
+    detail: String,
+    album_image_urls: Vec<String>,
+    /// Sent when the mix is opened, not with the list.
+    #[serde(skip)]
+    tracks: Vec<Value>,
+}
 
 #[derive(Clone, Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct DiscoverResponse {
-    tracks: Vec<Value>,
-    reasons: BTreeMap<String, String>,
-    generated_at: u64,
+    mixes: Vec<Mix>,
     status: &'static str,
     refresh_after_ms: Option<u64>,
 }
@@ -43,9 +64,7 @@ pub(super) struct DiscoverResponse {
 impl DiscoverResponse {
     fn empty(status: &'static str) -> Self {
         Self {
-            tracks: Vec::new(),
-            reasons: BTreeMap::new(),
-            generated_at: now(),
+            mixes: Vec::new(),
             status,
             refresh_after_ms: None,
         }
@@ -59,9 +78,19 @@ fn now() -> u64 {
         .as_millis() as u64
 }
 
+/// What a set of mixes was made for. Listening isn't part of it: a play must not reshuffle
+/// a mix that is being listened to.
+#[derive(Clone, PartialEq)]
+struct Key {
+    day: u64,
+    epoch: u64,
+    providers: Vec<ProviderId>,
+}
+
 struct CachedResult {
-    key: String,
+    key: Key,
     when: Instant,
+    ttl: Duration,
     response: DiscoverResponse,
 }
 
@@ -105,43 +134,35 @@ impl Discover {
     }
 }
 
-#[derive(Deserialize)]
-pub(super) struct RequestQuery {
-    limit: Option<usize>,
+pub(super) async fn list(State(state): State<AppState>) -> Response {
+    ([(CACHE_CONTROL, "no-store")], Json(request(&state).await)).into_response()
 }
 
-pub(super) async fn get(
+pub(super) async fn tracks(
     State(state): State<AppState>,
-    Query(query): Query<RequestQuery>,
-) -> Response {
-    let limit = query.limit.unwrap_or(ROW_LIMIT).clamp(1, ROW_LIMIT);
-    let response = match inputs(&state).await {
-        Ok(input) => request(state, input).await,
-        Err(error) => {
-            eprintln!("Discover could not read synchronized state: {error}");
-            DiscoverResponse::empty("stateUnavailable")
+    Path(id): Path<String>,
+) -> Result<Json<Vec<Value>>, ApiError> {
+    let started = Instant::now();
+    loop {
+        let response = request(&state).await;
+        if let Some(mix) = response.mixes.into_iter().find(|mix| mix.id == id) {
+            return Ok(Json(mix.tracks));
         }
-    };
-    let mut response = response;
-    response.tracks.truncate(limit);
-    let ids = response
-        .tracks
-        .iter()
-        .filter_map(track_id)
-        .collect::<BTreeSet<_>>();
-    response.reasons.retain(|id, _| ids.contains(id.as_str()));
-    ([(CACHE_CONTROL, "no-store")], Json(response)).into_response()
+        // A page restored after a restart asks before the mixes are made.
+        if response.status != "loading" || started.elapsed() > OPEN_WAIT {
+            return Err(ApiError::not_found(
+                "This mix is no longer available.".into(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 struct Inputs {
     history: Value,
-    saved: Value,
     local: Vec<Value>,
-    excluded: BTreeSet<String>,
-    providers: Vec<ProviderId>,
-    day: u64,
-    epoch: u64,
-    key: String,
+    /// Songs that aren't new: played, saved, or in a playlist.
+    known: BTreeSet<String>,
 }
 
 async fn inputs(state: &AppState) -> Result<Inputs, String> {
@@ -157,41 +178,21 @@ async fn inputs(state: &AppState) -> Result<Inputs, String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => b"{}".to_vec(),
         Err(e) => return Err(e.to_string()),
     };
-    let library = state
+    let mut known = state
         .library
         .read()
         .await
         .entries
         .iter()
         .map(|entry| {
-            entry.id()
+            format!("id:{}", entry.id())
         })
         .collect::<BTreeSet<_>>();
-    let providers = state.plugins.with("search");
-    let day = now() / DAY_MS;
-    let epoch = state.discover.epoch.load(Ordering::SeqCst);
     tokio::task::spawn_blocking(move || {
         let local = serde_json::from_slice::<BTreeMap<String, Value>>(&local_bytes)
             .map_err(|e| e.to_string())?;
-        let mut hash = Sha256::new();
-        for data in [
-            history.as_bytes(),
-            saved.as_bytes(),
-            &serde_json::to_vec(&local).map_err(|e| e.to_string())?,
-            &serde_json::to_vec(&library).map_err(|e| e.to_string())?,
-            &serde_json::to_vec(&providers).map_err(|e| e.to_string())?,
-            &day.to_le_bytes(),
-            &epoch.to_le_bytes(),
-        ] {
-            hash.update((data.len() as u64).to_le_bytes());
-            hash.update(data);
-        }
         let history: Value = serde_json::from_str(&history).map_err(|e| e.to_string())?;
         let saved: Value = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
-        let mut excluded = library
-            .into_iter()
-            .map(|id| format!("id:{id}"))
-            .collect::<BTreeSet<_>>();
         for track in history["entries"]
             .as_array()
             .into_iter()
@@ -199,92 +200,72 @@ async fn inputs(state: &AppState) -> Result<Inputs, String> {
             .map(|e| &e["track"])
             .chain(saved["tracks"].as_array().into_iter().flatten())
         {
-            excluded.extend(track_keys(track));
+            known.extend(track_keys(track));
         }
         Ok(Inputs {
             history,
-            saved,
             local: local.into_values().collect(),
-            excluded,
-            providers,
-            day,
-            epoch,
-            key: format!("{:x}", hash.finalize()),
+            known,
         })
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-async fn request(state: AppState, input: Inputs) -> DiscoverResponse {
+async fn request(state: &AppState) -> DiscoverResponse {
+    let key = Key {
+        day: now() / DAY_MS,
+        epoch: state.discover.epoch.load(Ordering::SeqCst),
+        providers: state.plugins.with("search"),
+    };
     let mut cache = state.discover.cache.lock().await;
-    if let Some(result) = &cache.result {
-        let ttl = if matches!(
-            result.response.status,
-            "providerUnavailable" | "databaseUnavailable" | "stateUnavailable"
-        ) {
-            ERROR_TTL
-        } else {
-            RESULT_TTL
-        };
-        if result.key == input.key && result.when.elapsed() < ttl {
-            return result.response.clone();
-        }
+    if let Some(result) = &cache.result
+        && result.key == key
+        && result.when.elapsed() < result.ttl
+    {
+        return result.response.clone();
     }
-    // Old tracks may remain useful while tastes refresh, but never after being played,
-    // saved or disconnected. Provider outages can also reuse the last successful matches.
-    let mut response = cache
-        .result
-        .as_ref()
-        .filter(|result| {
-            now().saturating_sub(result.response.generated_at) < MAX_STALE.as_millis() as u64
-        })
-        .map(|result| result.response.clone())
-        .unwrap_or_else(|| DiscoverResponse::empty("loading"));
-    response
-        .tracks
-        .retain(|track| allowed_cached(track, &input));
+    // Yesterday's mixes stay up while today's are made.
+    let mut response = cache.result.as_ref().map_or_else(
+        || DiscoverResponse::empty("loading"),
+        |result| result.response.clone(),
+    );
     response.status = "loading";
     response.refresh_after_ms = Some(2000);
     if !cache.running {
         cache.running = true;
-        let discover = state.discover.clone();
-        let key = input.key.clone();
-        let epoch = input.epoch;
         let state = state.clone();
         tokio::spawn(async move {
-            let outcome = tokio::time::timeout(JOB_TIMEOUT, generate(&state, &input)).await;
-            let result = match outcome {
-                Ok(Ok(response)) => response,
+            let outcome = tokio::time::timeout(JOB_TIMEOUT, async {
+                match inputs(&state).await {
+                    Ok(input) => generate(&state, &key, input).await,
+                    Err(error) => {
+                        eprintln!("Discover could not read synchronized state: {error}");
+                        Ok((DiscoverResponse::empty("stateUnavailable"), ERROR_TTL))
+                    }
+                }
+            })
+            .await;
+            let (mut response, ttl) = match outcome {
+                Ok(Ok(result)) => result,
                 Ok(Err(error)) => {
                     eprintln!("Discover metadata failed: {error}");
-                    DiscoverResponse::empty("databaseUnavailable")
+                    (DiscoverResponse::empty("databaseUnavailable"), ERROR_TTL)
                 }
-                Err(_) => DiscoverResponse::empty("providerUnavailable"),
+                Err(_) => (DiscoverResponse::empty("providerUnavailable"), ERROR_TTL),
             };
-            let mut cache = discover.cache.lock().await;
-            if discover.epoch.load(Ordering::SeqCst) == epoch {
-                let mut result = result;
-                if result.status == "providerUnavailable"
-                    && result.tracks.is_empty()
-                    && let Some(previous) = &cache.result
-                    && now().saturating_sub(previous.response.generated_at)
-                        < MAX_STALE.as_millis() as u64
+            let mut cache = state.discover.cache.lock().await;
+            if state.discover.epoch.load(Ordering::SeqCst) == key.epoch {
+                if response.mixes.is_empty()
+                    && let Some(previous) = cache.result.take()
                 {
-                    result.generated_at = previous.response.generated_at;
-                    result.tracks = previous
-                        .response
-                        .tracks
-                        .iter()
-                        .filter(|track| allowed_cached(track, &input))
-                        .cloned()
-                        .collect();
-                    result.reasons = previous.response.reasons.clone();
+                    response.mixes = previous.response.mixes;
                 }
                 cache.result = Some(CachedResult {
                     key,
                     when: Instant::now(),
-                    response: result,
+                    ttl,
+                    response,
                 });
             }
             cache.running = false;
@@ -297,33 +278,18 @@ fn track_id(track: &Value) -> Option<&str> {
     track["globalId"].as_str().or_else(|| track["id"].as_str())
 }
 
-fn allowed_cached(track: &Value, input: &Inputs) -> bool {
-    let provider = track["provider"].as_str().unwrap_or("");
-    let connected = provider == "local"
-        || input
-            .providers
-            .iter()
-            .any(|p| p.as_str() == provider);
-    connected
-        && !track_keys(track)
-            .iter()
-            .any(|key| input.excluded.contains(key))
-}
-
-async fn generate(state: &AppState, input: &Inputs) -> Result<DiscoverResponse, String> {
-    if input.history["entries"]
-        .as_array()
-        .is_none_or(Vec::is_empty)
-    {
-        return Ok(DiscoverResponse::empty("insufficientHistory"));
-    }
-    let (history, saved, day, database) = (
-        input.history.clone(),
-        input.saved.clone(),
-        input.day,
-        state.discover.database.clone(),
-    );
-    let (taste, candidates) = tokio::task::spawn_blocking(move || {
+async fn generate(
+    state: &AppState,
+    key: &Key,
+    input: Inputs,
+) -> Result<(DiscoverResponse, Duration), String> {
+    let Inputs {
+        history,
+        local,
+        known,
+    } = input;
+    let (day, database) = (key.day, state.discover.database.clone());
+    let (plans, listened) = tokio::task::spawn_blocking(move || {
         let mut guard = database.lock().map_err(|e| e.to_string())?;
         if guard.is_none() {
             *guard = Some(Database::bundled()?);
@@ -331,103 +297,196 @@ async fn generate(state: &AppState, input: &Inputs) -> Result<DiscoverResponse, 
         let db = guard
             .as_ref()
             .ok_or("Recommendation database unavailable")?;
-        let taste = Taste::build(db, &history, &saved, day * DAY_MS).map_err(|e| e.to_string())?;
-        let candidates = rank(db, &taste, day).map_err(|e| e.to_string())?;
-        Ok::<_, String>((taste, candidates))
+        let taste = Taste::build(db, &history, now()).map_err(|e| e.to_string())?;
+        let mut listened = HashMap::<String, f64>::new();
+        for song in &taste.songs {
+            let provider = song.track["provider"].as_str().unwrap_or("");
+            *listened.entry(provider.to_owned()).or_default() += song.weight;
+        }
+        let plans = if taste.genres.is_empty() {
+            Vec::new()
+        } else {
+            plan(db, &taste, day).map_err(|e| e.to_string())?
+        };
+        Ok::<_, String>((plans, listened))
     })
     .await
     .map_err(|e| e.to_string())??;
-    if taste.genres.is_empty() {
-        return Ok(DiscoverResponse::empty("insufficientHistory"));
+    if plans.is_empty() {
+        return Ok((DiscoverResponse::empty("insufficientHistory"), ERROR_TTL));
     }
-    if input.providers.is_empty() && input.local.is_empty() {
-        return Ok(DiscoverResponse::empty("noProviders"));
+    if key.providers.is_empty() && local.is_empty() {
+        return Ok((DiscoverResponse::empty("noProviders"), ERROR_TTL));
     }
+    // New songs come from the service the listener uses most.
+    let mut providers = key.providers.clone();
+    providers.sort_by_key(|provider| {
+        Reverse(
+            listened
+                .get(provider.as_str())
+                .copied()
+                .unwrap_or(0.0) as u64,
+        )
+    });
+    let (providers, local, known) = (&providers, &local, &known);
     let budget = &AtomicUsize::new(0);
     let failures = &AtomicUsize::new(0);
-    // Buffered (not unordered) preserves deterministic rank order regardless of network timing.
-    let resolved = stream::iter(candidates)
-        .map(|candidate| async move {
-            let mut tracks = input
-                .local
+    let artists = plans
+        .iter()
+        .flat_map(|plan| plan.artist.iter().chain(&plan.new_artists))
+        .map(|artist| (artist.id, artist.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let found = stream::iter(artists.into_values())
+        .map(|artist| async move {
+            let is_new = |track: &Value| {
+                !track_keys(track)
+                    .iter()
+                    .any(|identity| known.contains(identity))
+            };
+            let mut tracks = local
                 .iter()
                 .filter(|track| {
-                    candidate.artist.unambiguous_name
-                        && candidate
-                            .artist
+                    artist.unambiguous_name
+                        && artist
                             .names
                             .contains(&normalize(track["artist"].as_str().unwrap_or("")))
                         && crate::user_state::track(track)
-                        && allowed_cached(track, input)
+                        && is_new(track)
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            if tracks.is_empty() {
-                for &provider in &input.providers {
-                    match resolve(state, &candidate, provider, budget, input.epoch).await {
-                        Ok(found) => {
-                            tracks = found
-                                .into_iter()
-                                .filter_map(|track| serde_json::to_value(track).ok())
-                                .filter(|track| allowed_cached(track, input))
-                                .collect();
-                            if !tracks.is_empty() {
-                                break;
-                            }
-                        }
-                        Err(()) => {
-                            failures.fetch_add(1, Ordering::Relaxed);
-                        }
+            for &provider in providers {
+                if !tracks.is_empty() {
+                    break;
+                }
+                // A page can list one song several times over, in its versions.
+                let mut titles = BTreeSet::new();
+                match resolve(state, &artist, provider, budget, key.epoch).await {
+                    Ok(found) => tracks.extend(
+                        found
+                            .into_iter()
+                            .filter_map(|track| serde_json::to_value(track).ok())
+                            .filter(is_new)
+                            .filter(|track| titles.insert(song_title(track["title"].as_str().unwrap_or(""))))
+                            .take(TOP_SONGS),
+                    ),
+                    Err(()) => {
+                        failures.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
-            // One track per artist. Stable daily recording choice, independent of search ordering.
-            tracks.sort_by(|a, b| {
-                let hash = |t: &Value| {
-                    let digest = Sha256::digest(track_id(t).unwrap_or("").as_bytes());
-                    rotation(
-                        u64::from_le_bytes(digest[..8].try_into().unwrap()),
-                        input.day,
-                    )
-                };
-                hash(a)
-                    .total_cmp(&hash(b))
-                    .then(track_id(a).cmp(&track_id(b)))
-            });
-            (candidate, tracks)
+            daily_order(&mut tracks, key.day);
+            (artist.id, tracks)
         })
-        .buffered(RESOLUTION_CONCURRENCY)
-        .collect::<Vec<_>>()
+        .buffer_unordered(RESOLUTION_CONCURRENCY)
+        .collect::<HashMap<_, _>>()
         .await;
     let mut response = DiscoverResponse::empty("ready");
-    let mut seen = BTreeSet::new();
-    for (candidate, tracks) in resolved {
-        for track in tracks {
-            let identities = track_keys(&track);
-            if identities.iter().any(|identity| seen.contains(identity)) {
-                continue;
-            }
-            seen.extend(identities);
-            if let Some(id) = track_id(&track) {
-                response
-                    .reasons
-                    .insert(id.to_owned(), candidate.reason.clone());
-            }
-            response.tracks.push(track);
-            break;
-        }
-        if response.tracks.len() == ROW_LIMIT {
-            break;
-        }
-    }
-    if response.tracks.is_empty() {
-        response.status = if failures.load(Ordering::Relaxed) > 0 {
+    response.mixes = plans
+        .iter()
+        .filter_map(|plan| assemble(plan, &found, key))
+        .collect();
+    let failed = failures.load(Ordering::Relaxed) > 0;
+    if response.mixes.is_empty() {
+        response.status = if failed {
             "providerUnavailable"
         } else {
             "noMatches"
         };
     }
-    Ok(response)
+    let ttl = match (response.mixes.is_empty(), failed) {
+        (true, true) => ERROR_TTL,
+        (false, false) => RESULT_TTL,
+        _ => PARTIAL_TTL,
+    };
+    Ok((response, ttl))
+}
+
+/// The same shuffle all day, whatever order songs were found in.
+fn daily_order(tracks: &mut [Value], day: u64) {
+    tracks.sort_by(|a, b| {
+        let rotation = |track| text_rotation(track_id(track).unwrap_or(""), day);
+        rotation(a)
+            .total_cmp(&rotation(b))
+            .then(track_id(a).cmp(&track_id(b)))
+    });
+}
+
+fn assemble(plan: &Plan, found: &HashMap<i64, Vec<Value>>, key: &Key) -> Option<Mix> {
+    let songs = |artist: &Artist, count| found.get(&artist.id).into_iter().flatten().take(count);
+    let mut seen = BTreeSet::new();
+    let mut tracks = plan
+        .familiar
+        .iter()
+        .filter(|track| {
+            let provider = track["provider"].as_str().unwrap_or("");
+            provider == "local" || key.providers.iter().any(|p| p.as_str() == provider)
+        })
+        .chain(
+            plan.artist
+                .iter()
+                .flat_map(|artist| songs(artist, OWN_NEW_SONGS)),
+        )
+        .chain(
+            plan.new_artists
+                .iter()
+                .flat_map(|artist| songs(artist, NEW_SONGS_PER_ARTIST)),
+        )
+        .filter(|track| {
+            let identities = track_keys(track);
+            let new = !identities.iter().any(|identity| seen.contains(identity));
+            seen.extend(identities);
+            new
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if tracks.len() < MIN_TRACKS {
+        return None;
+    }
+    daily_order(&mut tracks, key.day);
+    // The mix's own artist is in its title; its albums lead the cover.
+    let own = plan.artist.as_ref().map(|artist| normalize(&artist.name));
+    let (mut names, mut own_covers, mut covers) = (Vec::<&str>::new(), Vec::new(), Vec::new());
+    for track in &tracks {
+        let artist = track["artists"][0]["name"]
+            .as_str()
+            .or_else(|| track["artist"].as_str())
+            .unwrap_or("");
+        let is_own = own.as_ref() == Some(&normalize(artist));
+        if !is_own && !names.contains(&artist) {
+            names.push(artist);
+        }
+        // The server's own small copy; a file's embedded picture is already served from here.
+        let picture = track["album"]["coverUrl"]
+            .as_str()
+            .or_else(|| track["nativeCover"].as_str())
+            .filter(|url| url.starts_with("https://"));
+        let cover = match (picture, track["provider"].as_str()) {
+            (Some(url), Some(provider)) => Some(format!(
+                "/api/artwork/thumbnail?provider={provider}&url={}",
+                urlencoding::encode(url)
+            )),
+            _ => track["cover"]
+                .as_str()
+                .and_then(|url| Some(url[url.find("/api/")?..].to_owned())),
+        };
+        if is_own { &mut own_covers } else { &mut covers }.extend(cover);
+    }
+    let mut seen = BTreeSet::new();
+    let covers = own_covers
+        .into_iter()
+        .chain(covers)
+        .filter(|cover| seen.insert(cover.clone()))
+        .take(4)
+        .collect();
+    names.truncate(3);
+    Some(Mix {
+        id: plan.id.clone(),
+        title: plan.title.clone(),
+        detail: names.join(", "),
+        album_image_urls: covers,
+        tracks,
+    })
 }
 
 /// Keep all identities, so a recording with an ISRC also deduplicates a catalog
@@ -440,7 +499,7 @@ fn track_keys(track: &Value) -> Vec<String> {
     if let Some(isrc) = track["isrc"].as_str().filter(|s| !s.is_empty()) {
         keys.push(format!("isrc:{}", isrc.to_uppercase()));
     }
-    let title = normalize(
+    let title = song_title(
         track["title"]
             .as_str()
             .or_else(|| track["name"].as_str())
@@ -498,37 +557,30 @@ fn matching_tracks(
 
 async fn resolve(
     state: &AppState,
-    candidate: &Candidate,
+    artist: &Artist,
     provider: ProviderId,
     budget: &AtomicUsize,
     epoch: u64,
 ) -> Result<Vec<TrackMetadata>, ()> {
-    resolve_with(
-        &state.discover,
-        candidate,
-        provider,
-        budget,
-        epoch,
-        || async {
-            search_tracks(
-                State(state.clone()),
-                Query(SearchTracksRequest {
-                    provider,
-                    query: candidate.artist.name.clone(),
-                    limit: Some(SEARCH_LIMIT),
-                    offset: 0,
-                }),
-            )
-            .await
-            .map(|Json(page)| page)
-        },
-    )
+    resolve_with(&state.discover, artist, provider, budget, epoch, || async {
+        search_tracks(
+            State(state.clone()),
+            Query(SearchTracksRequest {
+                provider,
+                query: artist.name.clone(),
+                limit: Some(SEARCH_LIMIT),
+                offset: 0,
+            }),
+        )
+        .await
+        .map(|Json(page)| page)
+    })
     .await
 }
 
 async fn resolve_with<F, Fut>(
     discover: &Discover,
-    candidate: &Candidate,
+    artist: &Artist,
     provider: ProviderId,
     budget: &AtomicUsize,
     epoch: u64,
@@ -538,7 +590,7 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<SearchPage, ApiError>>,
 {
-    let key = (candidate.artist.id, provider);
+    let key = (artist.id, provider);
     let stale = {
         let cache = discover.cache.lock().await;
         let matched = cache.matches.get(&key).cloned();
@@ -568,7 +620,7 @@ where
     if budget.fetch_add(1, Ordering::Relaxed) >= LOOKUP_BUDGET {
         return Ok(Vec::new());
     }
-    if candidate.artist.name.chars().count() > 160 {
+    if artist.name.chars().count() > 160 {
         return Ok(Vec::new());
     }
     let result = tokio::time::timeout(Duration::from_secs(8), search())
@@ -580,7 +632,7 @@ where
     }
     match result {
         Ok(page) => {
-            let tracks = matching_tracks(&candidate.artist, provider, page.tracks);
+            let tracks = matching_tracks(artist, provider, page.tracks);
             cache.backoff.remove(&provider);
             if cache.matches.len() >= MATCH_CACHE_LIMIT
                 && let Some(oldest) = cache
