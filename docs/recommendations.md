@@ -6,6 +6,7 @@ actually listened, follows explicit artist/genre relationships in bundled SQLite
 metadata, and finds playable tracks through the existing music providers. Clients
 only fetch and display the results. A mix opens like a service's mix, as a
 read-only playlist that can be played, queued, duplicated, and downloaded.
+The same engine suggests new songs at the bottom of each playlist.
 
 There are no artist vectors, nearest-neighbor searches, precomputed neighbor
 lists, collaborative filtering, user comparisons, machine learning, personalized
@@ -144,20 +145,23 @@ existing server data directory; the recommendation database is immutable.
 
 Constants live beside the calculation they tune.
 
-**Taste** (`taste.rs`) comes from listening history alone:
+**Taste** (`taste.rs`) comes from listening history and liked songs:
 
-1. A song played once and never again shapes nothing. Its artists only stop
-   counting as new. Playlists and the saved library shape nothing either; their
-   songs are just not offered as new ones.
+1. A song played once and never again shapes nothing, unless it is liked. Its
+   artists only stop counting as new. Other playlists and the saved library shape
+   nothing either; their songs are just not offered as new ones.
 2. A song's weight is the time it was heard. The history keeps when each play
    started, so a play ran until the next one started, at most the song's length. A
    play left before its half is a skip and counts for nothing, here and in rule 1.
    Each play is weighted by its own age: `0.35 + 0.65 / (1 + age_days / 45)`. Plays
    from before their times were kept count in full, at the 0.35 floor.
-3. Collaborative credits split a song's weight. An artist's weight is the sum. A
+3. A liked song, one in the synchronized playlist with the ID `liked`, weighs as
+   much as 20 full plays today on top of its listening, played or not. That does
+   not fade.
+4. Collaborative credits split a song's weight. An artist's weight is the sum. A
    name unique among retained artists counts even when MusicBrainz knows an
    unretained homonym; catalog resolution stays strict.
-4. Each artist gives its genres `sqrt(weight / genre_count)`, so one artist cannot
+5. Each artist gives its genres `sqrt(weight / genre_count)`, so one artist cannot
    decide every genre. When no artist is identified, the track's own genre names
    stand in. The strongest 16 genres are kept and normalized.
 
@@ -193,6 +197,12 @@ Remaster)", "Song - Live") count as the same song.
    Genres over 4,096 artists use a rotating indexed window.
 5. Artists are picked greedily, divided by `1 + 0.60 * already_picked_from_genre`.
 
+**Playlist suggestions** use a taste made of the playlist's own songs, each counting
+the same; listening and likes play no part. A page is up to eight new artists ranked
+against that taste and four of the playlist's own, with up to two new songs from each,
+one of every artist first. Songs already played, saved, or in any playlist are left
+out. The order holds for a UTC day, so pages do not repeat an artist.
+
 ## Catalog resolution, refresh, and failure behavior
 
 `server/src/api/discover.rs` looks the planned artists up with existing catalog
@@ -220,6 +230,10 @@ nothing could be made. The previous mixes stay up meanwhile. Sign-in and sign-ou
 clear matches and mixes. Everything is process-local: a server restart makes the
 day's mixes again, from the history as it is then.
 
+Playlist suggestions are looked up when asked for, through the same match cache and
+limits, and a page stops after 30 seconds with what it has. Clients keep at least ten
+songs ready beyond the five they show, so a refresh does not wait for a lookup.
+
 Clients poll every two seconds while mixes are being made. Opening a mix that is
 not ready waits up to 45 seconds for it.
 
@@ -229,6 +243,8 @@ not ready waits up to 45 seconds for it.
   `albumImageUrls`), `status`, and optional `refreshAfterMs`.
 * `GET /api/recommendations/mixes/{id}`: the mix's songs. Songs from history are
   the client's own saved tracks; new ones use the provider track contract.
+* `POST /api/recommendations/playlist` with the playlist's `songs` and a `page` from
+  0: `songs` to suggest, and `more`, whether to ask for the next page.
 
 Statuses are `loading`, `ready`, `insufficientHistory`, `noProviders`, `noMatches`,
 `providerUnavailable`, `databaseUnavailable`, and `stateUnavailable`. Responses
@@ -245,7 +261,7 @@ service, recurring license fee, or runtime Wikidata/MusicBrainz request.
 ## Validation and limitations
 
 Rust tests cover the database, identity matching, taste weights, songs played
-once, ranking, mix planning, provider matching, caches, outages, lookup budgets,
+once, likes, ranking, mix planning, playlist suggestions, provider matching, caches, outages, lookup budgets,
 sign-out races, and synchronized history becoming mixes. Frontend tests cover API
 conversion/media rebasing, cancellation, Home row order, loading/empty states,
 opening a mix, reconnects, and stale responses.

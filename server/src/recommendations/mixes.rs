@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::{
     database::{Artist, Database, song_title},
-    ranking::{rank, text_rotation},
+    ranking::{rank, rotation, text_rotation},
     taste::Taste,
 };
 
@@ -22,6 +22,9 @@ const SONGS_PER_ARTIST: usize = 2;
 const RELATED: f64 = 0.3;
 /// Two genre mixes sharing more of their artists than this would be the same mix twice.
 const SAME_GENRE: f64 = 0.6;
+/// Of the artists looked up for one page of a playlist's suggestions, how many are in it already.
+const SUGGESTED_OWN: usize = 4;
+const SUGGESTED_NEW: usize = 8;
 
 pub struct Plan {
     pub id: String,
@@ -64,6 +67,33 @@ fn unused(ranked: Vec<Artist>, used: &mut BTreeSet<i64>, count: usize) -> Vec<Ar
         .filter(|artist| used.insert(artist.id))
         .take(count)
         .collect()
+}
+
+/// Artists to suggest songs of for a playlist with this taste, a `page` at a time: ones like its
+/// own, with some of its own among them. The same all `day`, so pages never repeat an artist.
+pub fn suggested(db: &Database, taste: &Taste, day: u64, page: usize) -> rusqlite::Result<Vec<Artist>> {
+    let mut own = taste
+        .artists
+        .iter()
+        .map(|(&id, &weight)| (id, weight * (0.5 + rotation(id as u64, day))))
+        .collect::<Vec<_>>();
+    descending(&mut own);
+    let mut own = own.into_iter().skip(page * SUGGESTED_OWN).take(SUGGESTED_OWN);
+    // The playlist's own artists rank too, far down; they have their places already.
+    let mut new = rank(db, taste, &taste.genres, None, day, (page + 1) * SUGGESTED_NEW + taste.artists.len().min(40))?
+        .into_iter()
+        .filter(|artist| !taste.artists.contains_key(&artist.id))
+        .skip(page * SUGGESTED_NEW)
+        .take(SUGGESTED_NEW);
+    db.forget_profiles();
+    let mut artists = Vec::new();
+    for _ in 0..SUGGESTED_OWN {
+        artists.extend(new.by_ref().take(SUGGESTED_NEW / SUGGESTED_OWN));
+        if let Some((id, _)) = own.next() {
+            artists.push(db.artist(id)?);
+        }
+    }
+    Ok(artists)
 }
 
 pub fn plan(db: &Database, taste: &Taste, day: u64) -> rusqlite::Result<Vec<Plan>> {

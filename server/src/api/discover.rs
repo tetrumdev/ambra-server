@@ -1,5 +1,5 @@
 //! Builds the home mixes in the background: looks planned artists up in the connected catalogs.
-//! What goes in each mix is decided in recommendations.
+//! What goes in each mix is decided in recommendations. Playlists' suggestions are looked up here too.
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -14,7 +14,7 @@ use serde_json::json;
 use super::*;
 use crate::recommendations::{
     database::{Artist, Database, normalize, song_title},
-    mixes::{Plan, plan},
+    mixes::{Plan, plan, suggested},
     ranking::text_rotation,
     taste::{DAY_MS, Taste},
 };
@@ -40,6 +40,12 @@ const MAX_STALE: Duration = Duration::from_secs(7 * 24 * 3600);
 const JOB_TIMEOUT: Duration = Duration::from_secs(180);
 /// How long opening a mix waits for one still being made; clients give up at 55 seconds.
 const OPEN_WAIT: Duration = Duration::from_secs(45);
+/// A playlist's suggestions go out with what was found by then.
+const SUGGEST_WAIT: Duration = Duration::from_secs(30);
+/// Pages of suggestions a playlist has in a day, each a dozen artists.
+const SUGGEST_PAGES: usize = 25;
+/// The playlist the apps keep liked songs in.
+const LIKED_PLAYLIST: &str = "liked";
 
 #[derive(Clone, Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -160,6 +166,7 @@ pub(super) async fn tracks(
 
 struct Inputs {
     history: Value,
+    liked: Vec<Value>,
     local: Vec<Value>,
     /// Songs that aren't new: played, saved, or in a playlist.
     known: BTreeSet<String>,
@@ -204,12 +211,31 @@ async fn inputs(state: &AppState) -> Result<Inputs, String> {
         }
         Ok(Inputs {
             history,
+            liked: liked(&saved),
             local: local.into_values().collect(),
             known,
         })
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+fn liked(playlists: &Value) -> Vec<Value> {
+    let ids = playlists["playlists"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|playlist| playlist["id"] == LIKED_PLAYLIST)
+        .flat_map(|playlist| playlist["trackIds"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect::<BTreeSet<_>>();
+    playlists["tracks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|track| track_id(track).is_some_and(|id| ids.contains(id)))
+        .cloned()
+        .collect()
 }
 
 async fn request(state: &AppState) -> DiscoverResponse {
@@ -278,6 +304,167 @@ fn track_id(track: &Value) -> Option<&str> {
     track["globalId"].as_str().or_else(|| track["id"].as_str())
 }
 
+/// Runs `work` on the bundled database, on a blocking worker.
+async fn with_database<T: Send + 'static>(
+    state: &AppState,
+    work: impl FnOnce(&Database) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let database = state.discover.database.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut guard = database.lock().map_err(|e| e.to_string())?;
+        if guard.is_none() {
+            *guard = Some(Database::bundled()?);
+        }
+        work(guard
+            .as_ref()
+            .ok_or("Recommendation database unavailable")?)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The services, the one this taste's songs mostly come from first.
+fn by_use(mut providers: Vec<ProviderId>, taste: &Taste) -> Vec<ProviderId> {
+    let mut listened = HashMap::<&str, f64>::new();
+    for song in &taste.songs {
+        *listened.entry(song.track["provider"].as_str().unwrap_or("")).or_default() += song.weight;
+    }
+    providers.sort_by_key(|provider| Reverse(listened.get(provider.as_str()).copied().unwrap_or(0.0) as u64));
+    providers
+}
+
+/// Looks artists up for songs that aren't `known` yet: in imported music, then in each service.
+struct Finder<'a> {
+    state: &'a AppState,
+    providers: &'a [ProviderId],
+    local: &'a [Value],
+    known: &'a BTreeSet<String>,
+    day: u64,
+    epoch: u64,
+    budget: AtomicUsize,
+    failures: AtomicUsize,
+}
+
+impl Finder<'_> {
+    async fn songs(&self, artist: &Artist) -> Vec<Value> {
+        let is_new = |track: &Value| {
+            !track_keys(track)
+                .iter()
+                .any(|identity| self.known.contains(identity))
+        };
+        let mut tracks = self
+            .local
+            .iter()
+            .filter(|track| {
+                artist.unambiguous_name
+                    && artist
+                        .names
+                        .contains(&normalize(track["artist"].as_str().unwrap_or("")))
+                    && crate::user_state::track(track)
+                    && is_new(track)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for &provider in self.providers {
+            if !tracks.is_empty() {
+                break;
+            }
+            // A page can list one song several times over, in its versions.
+            let mut titles = BTreeSet::new();
+            match resolve(self.state, artist, provider, &self.budget, self.epoch).await {
+                Ok(found) => tracks.extend(
+                    found
+                        .into_iter()
+                        .filter_map(|track| serde_json::to_value(track).ok())
+                        .filter(is_new)
+                        .filter(|track| titles.insert(song_title(track["title"].as_str().unwrap_or(""))))
+                        .take(TOP_SONGS),
+                ),
+                Err(()) => {
+                    self.failures.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        daily_order(&mut tracks, self.day);
+        tracks
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct SuggestRequest {
+    /// The playlist's songs, or enough of them to tell its taste.
+    songs: Vec<Value>,
+    #[serde(default)]
+    page: usize,
+}
+
+#[derive(Serialize)]
+pub(super) struct Suggestions {
+    songs: Vec<Value>,
+    /// Whether the next page can have any.
+    more: bool,
+}
+
+/// New songs that suit a playlist, a page at a time; apps keep some ahead of what they show.
+pub(super) async fn suggest(
+    State(state): State<AppState>,
+    Json(SuggestRequest { songs, page }): Json<SuggestRequest>,
+) -> Result<Json<Suggestions>, ApiError> {
+    let unavailable = |error: String| {
+        eprintln!("Playlist suggestions failed: {error}");
+        ApiError::service_unavailable("Suggestions are temporarily unavailable.")
+    };
+    let nothing = Json(Suggestions { songs: Vec::new(), more: false });
+    if page >= SUGGEST_PAGES {
+        return Ok(nothing);
+    }
+    let (day, epoch) = (now() / DAY_MS, state.discover.epoch.load(Ordering::SeqCst));
+    let Inputs { local, mut known, .. } = inputs(&state).await.map_err(unavailable)?;
+    known.extend(songs.iter().flat_map(track_keys));
+    let (artists, taste) = with_database(&state, move |db| {
+        let taste = Taste::of_songs(db, &songs).map_err(|e| e.to_string())?;
+        Ok((suggested(db, &taste, day, page).map_err(|e| e.to_string())?, taste))
+    })
+    .await
+    .map_err(unavailable)?;
+    if artists.is_empty() {
+        return Ok(nothing);
+    }
+    let finder = Finder {
+        state: &state,
+        providers: &by_use(state.plugins.with("search"), &taste),
+        local: &local,
+        known: &known,
+        day,
+        epoch,
+        budget: AtomicUsize::new(0),
+        failures: AtomicUsize::new(0),
+    };
+    let finder = &finder;
+    let found = stream::iter(artists)
+        .map(|artist| async move { finder.songs(&artist).await })
+        .buffered(RESOLUTION_CONCURRENCY)
+        .take_until(tokio::time::sleep(SUGGEST_WAIT))
+        .collect::<Vec<_>>()
+        .await;
+    // One song of each artist before a second of any.
+    let mut seen = BTreeSet::new();
+    let songs = (0..NEW_SONGS_PER_ARTIST)
+        .flat_map(|turn| found.iter().filter_map(move |songs| songs.get(turn)))
+        .filter(|track| {
+            let identities = track_keys(track);
+            let new = !identities.iter().any(|identity| seen.contains(identity));
+            seen.extend(identities);
+            new
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if songs.is_empty() && finder.failures.load(Ordering::Relaxed) > 0 {
+        return Err(ApiError::service_unavailable("Music services are temporarily unavailable."));
+    }
+    Ok(Json(Suggestions { songs, more: page + 1 < SUGGEST_PAGES }))
+}
+
 async fn generate(
     state: &AppState,
     key: &Key,
@@ -285,99 +472,46 @@ async fn generate(
 ) -> Result<(DiscoverResponse, Duration), String> {
     let Inputs {
         history,
+        liked,
         local,
         known,
     } = input;
-    let (day, database) = (key.day, state.discover.database.clone());
-    let (plans, listened) = tokio::task::spawn_blocking(move || {
-        let mut guard = database.lock().map_err(|e| e.to_string())?;
-        if guard.is_none() {
-            *guard = Some(Database::bundled()?);
-        }
-        let db = guard
-            .as_ref()
-            .ok_or("Recommendation database unavailable")?;
-        let taste = Taste::build(db, &history, now()).map_err(|e| e.to_string())?;
-        let mut listened = HashMap::<String, f64>::new();
-        for song in &taste.songs {
-            let provider = song.track["provider"].as_str().unwrap_or("");
-            *listened.entry(provider.to_owned()).or_default() += song.weight;
-        }
+    let day = key.day;
+    let (plans, taste) = with_database(state, move |db| {
+        let taste = Taste::build(db, &history, &liked, now()).map_err(|e| e.to_string())?;
         let plans = if taste.genres.is_empty() {
             Vec::new()
         } else {
             plan(db, &taste, day).map_err(|e| e.to_string())?
         };
-        Ok::<_, String>((plans, listened))
+        Ok((plans, taste))
     })
-    .await
-    .map_err(|e| e.to_string())??;
+    .await?;
     if plans.is_empty() {
         return Ok((DiscoverResponse::empty("insufficientHistory"), ERROR_TTL));
     }
     if key.providers.is_empty() && local.is_empty() {
         return Ok((DiscoverResponse::empty("noProviders"), ERROR_TTL));
     }
-    // New songs come from the service the listener uses most.
-    let mut providers = key.providers.clone();
-    providers.sort_by_key(|provider| {
-        Reverse(
-            listened
-                .get(provider.as_str())
-                .copied()
-                .unwrap_or(0.0) as u64,
-        )
-    });
-    let (providers, local, known) = (&providers, &local, &known);
-    let budget = &AtomicUsize::new(0);
-    let failures = &AtomicUsize::new(0);
+    let finder = Finder {
+        state,
+        // New songs come from the service the listener uses most.
+        providers: &by_use(key.providers.clone(), &taste),
+        local: &local,
+        known: &known,
+        day,
+        epoch: key.epoch,
+        budget: AtomicUsize::new(0),
+        failures: AtomicUsize::new(0),
+    };
+    let finder = &finder;
     let artists = plans
         .iter()
         .flat_map(|plan| plan.artist.iter().chain(&plan.new_artists))
         .map(|artist| (artist.id, artist.clone()))
         .collect::<BTreeMap<_, _>>();
     let found = stream::iter(artists.into_values())
-        .map(|artist| async move {
-            let is_new = |track: &Value| {
-                !track_keys(track)
-                    .iter()
-                    .any(|identity| known.contains(identity))
-            };
-            let mut tracks = local
-                .iter()
-                .filter(|track| {
-                    artist.unambiguous_name
-                        && artist
-                            .names
-                            .contains(&normalize(track["artist"].as_str().unwrap_or("")))
-                        && crate::user_state::track(track)
-                        && is_new(track)
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            for &provider in providers {
-                if !tracks.is_empty() {
-                    break;
-                }
-                // A page can list one song several times over, in its versions.
-                let mut titles = BTreeSet::new();
-                match resolve(state, &artist, provider, budget, key.epoch).await {
-                    Ok(found) => tracks.extend(
-                        found
-                            .into_iter()
-                            .filter_map(|track| serde_json::to_value(track).ok())
-                            .filter(is_new)
-                            .filter(|track| titles.insert(song_title(track["title"].as_str().unwrap_or(""))))
-                            .take(TOP_SONGS),
-                    ),
-                    Err(()) => {
-                        failures.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-            daily_order(&mut tracks, key.day);
-            (artist.id, tracks)
-        })
+        .map(|artist| async move { (artist.id, finder.songs(&artist).await) })
         .buffer_unordered(RESOLUTION_CONCURRENCY)
         .collect::<HashMap<_, _>>()
         .await;
@@ -386,7 +520,7 @@ async fn generate(
         .iter()
         .filter_map(|plan| assemble(plan, &found, key))
         .collect();
-    let failed = failures.load(Ordering::Relaxed) > 0;
+    let failed = finder.failures.load(Ordering::Relaxed) > 0;
     if response.mixes.is_empty() {
         response.status = if failed {
             "providerUnavailable"

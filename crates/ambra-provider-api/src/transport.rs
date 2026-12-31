@@ -12,6 +12,30 @@ pub(crate) fn client(path: &str) -> reqwest::Result<reqwest::Client> {
     builder.build()
 }
 
+/// Sends `request`. On Windows, two calls made at once can want the same free pipe instance; the
+/// one that loses is refused before anything is sent, and the listener opens another at once.
+pub(crate) async fn send(request: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    #[cfg(windows)]
+    {
+        use std::time::Duration;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while let Some(attempt) = request.try_clone() {
+            match attempt.send().await {
+                Err(error) if pipe_busy(&error) && tokio::time::Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(2)).await,
+                sent => return sent,
+            }
+        }
+    }
+    request.send().await
+}
+
+#[cfg(windows)]
+fn pipe_busy(error: &reqwest::Error) -> bool {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    std::iter::successors(Some(error as &(dyn std::error::Error + 'static)), |error| error.source())
+        .any(|error| error.downcast_ref::<std::io::Error>().is_some_and(|error| error.raw_os_error() == Some(ERROR_PIPE_BUSY)))
+}
+
 #[cfg(unix)]
 pub(crate) fn listen(path: &str) -> io::Result<tokio::net::UnixListener> {
     use std::os::unix::fs::PermissionsExt;

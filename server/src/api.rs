@@ -290,6 +290,7 @@ pub async fn serve(bind: Option<String>) -> ServerResult<()> {
         .route("/api/library/tracks/remove", post(remove_tracks))
         .route("/api/recommendations/mixes", get(discover::list))
         .route("/api/recommendations/mixes/{id}", get(discover::tracks))
+        .route("/api/recommendations/playlist", post(discover::suggest))
         .route("/api/providers/{provider}/recommendations", get(provider_recommendations::list))
         .route("/api/providers/{provider}/recommendations/{id}", get(provider_recommendations::tracks))
         .route("/api/providers/{provider}/recommendations/{id}/artwork", get(provider_recommendations::artwork))

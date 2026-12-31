@@ -206,7 +206,7 @@ impl Host {
 
     async fn post<T: serde::de::DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
         let request = self.http.post(format!("http://host/v1/host/{path}")).timeout(Duration::from_secs(30));
-        crate::host::answer(request.bearer_auth(&self.token).json(body).send().await).await
+        crate::host::answer(transport::send(request.bearer_auth(&self.token).json(body)).await).await
     }
 
     /// Events are snapshots, so one that couldn't be delivered is replaced by the next.

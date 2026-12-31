@@ -4,6 +4,7 @@ pub mod flac_hls;
 pub mod gate;
 pub mod hyperdht;
 pub mod identity;
+pub mod invite;
 pub mod lan;
 pub mod loopback;
 pub mod manager;

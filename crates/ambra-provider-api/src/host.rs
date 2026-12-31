@@ -28,7 +28,7 @@ impl Client {
 
     pub(crate) async fn call<T: DeserializeOwned>(&self, method: &str, arguments: &impl Serialize) -> Result<T> {
         let request = self.http.post(format!("http://plugin/v1/call/{method}")).timeout(CALL_LIMIT);
-        answer(request.bearer_auth(&self.token).json(arguments).send().await).await
+        answer(transport::send(request.bearer_auth(&self.token).json(arguments)).await).await
     }
 
     /// Audio whose source is `Location::Stream`. Dropping the response stops the plugin's work.
@@ -40,7 +40,7 @@ impl Client {
         if let Some(range) = range {
             request = request.header(header::RANGE, range);
         }
-        checked(request.bearer_auth(&self.token).send().await).await
+        checked(transport::send(request.bearer_auth(&self.token)).await).await
     }
 
     pub async fn live(&self, stream_id: &str, client: Option<&str>, compressed: bool) -> Result<reqwest::Response> {
@@ -48,7 +48,7 @@ impl Client {
         if let Some(client) = client {
             request = request.header(CLIENT_HEADER, client);
         }
-        checked(request.bearer_auth(&self.token).send().await).await
+        checked(transport::send(request.bearer_auth(&self.token)).await).await
     }
 
     /// Passes a request on to the provider's own routes. `path` starts with `shared/` or `local/`
@@ -66,7 +66,7 @@ impl Client {
         if let Some(client) = client {
             request = request.header(CLIENT_HEADER, client);
         }
-        request.bearer_auth(&self.token).send().await.map_err(unavailable)
+        transport::send(request.bearer_auth(&self.token)).await.map_err(unavailable)
     }
 }
 

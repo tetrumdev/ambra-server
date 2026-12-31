@@ -48,13 +48,13 @@ impl TrackRef {
 #[serde(rename_all = "camelCase")]
 struct ClientJob {
     id: u64,
-    tracks: Vec<TrackRef>,
+    tracks: Arc<Vec<TrackRef>>,
     quality: Quality,
 }
 
 struct ServerJob {
     id: u64,
-    tracks: Vec<TrackRef>,
+    tracks: Arc<Vec<TrackRef>>,
     quality: Quality,
 }
 
@@ -62,6 +62,11 @@ struct ServerJob {
 #[serde(rename_all = "camelCase")]
 struct JobStatus {
     id: u64,
+    /// What was chosen, such as an album's name. Older apps don't say.
+    title: Option<String>,
+    /// Kept so the job can be tried again.
+    #[serde(skip)]
+    tracks: Arc<Vec<TrackRef>>,
     /// `server` or `client`.
     target: &'static str,
     client_id: Option<String>,
@@ -92,6 +97,9 @@ pub(super) struct Downloads {
     store: Result<Store, String>,
     clients: SyncMutex<HashMap<String, ClientAgent>>,
     jobs: SyncMutex<VecDeque<JobStatus>>,
+    /// Jobs a listener stopped, so a device still working on one is told to give up. A job
+    /// that is only unknown (the server restarted) carries on.
+    stopped: SyncMutex<HashSet<u64>>,
     next_job: AtomicU64,
     server_jobs: mpsc::UnboundedSender<ServerJob>,
     server_receiver: SyncMutex<Option<mpsc::UnboundedReceiver<ServerJob>>>,
@@ -120,6 +128,7 @@ impl Downloads {
             store,
             clients: SyncMutex::new(HashMap::new()),
             jobs: SyncMutex::new(VecDeque::new()),
+            stopped: SyncMutex::new(HashSet::new()),
             // Unique across restarts: apps skip job IDs they've already taken.
             next_job: AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |since| since.as_millis() as u64)),
             server_jobs,
@@ -140,6 +149,27 @@ impl Downloads {
         if let Some(job) = lock(&self.jobs).iter_mut().find(|job| job.id == id) {
             change(job);
         }
+    }
+
+    fn is_stopped(&self, id: u64) -> bool {
+        lock(&self.stopped).contains(&id)
+    }
+
+    /// Takes a job off the list, and stops it if it isn't done. Returns the job.
+    fn forget_job(&self, id: u64) -> Option<JobStatus> {
+        let job = {
+            let mut jobs = lock(&self.jobs);
+            let index = jobs.iter().position(|job| job.id == id)?;
+            jobs.remove(index)?
+        };
+        if !job.finished {
+            lock(&self.stopped).insert(id);
+        }
+        for agent in lock(&self.clients).values_mut() {
+            agent.queue.retain(|job| job.id != id);
+            agent.sent.retain(|job| job.id != id);
+        }
+        Some(job)
     }
 
     fn add_job(&self, job: JobStatus) {
@@ -184,6 +214,8 @@ pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/downloads", get(list).post(create))
         .route("/api/downloads/remove", post(remove))
+        .route("/api/downloads/jobs/{job_id}/forget", post(forget))
+        .route("/api/downloads/jobs/{job_id}/retry", post(retry))
         .route("/api/downloads/clients", get(clients))
         .route("/api/downloads/clients/{client_id}/jobs", get(collect))
         .route("/api/downloads/clients/{client_id}/progress", post(progress))
@@ -200,7 +232,10 @@ pub(super) fn start(state: AppState) {
     let Some(mut receiver) = lock(&state.downloads.server_receiver).take() else { return };
     tokio::spawn(async move {
         while let Some(job) = receiver.recv().await {
-            for track in &job.tracks {
+            for track in job.tracks.iter() {
+                if state.downloads.is_stopped(job.id) {
+                    break;
+                }
                 state.downloads.update_job(job.id, |status| status.current = Some(track.id()));
                 match save_on_server(&state, track, job.quality).await {
                     Ok(()) => state.downloads.update_job(job.id, |status| status.done += 1),
@@ -274,6 +309,8 @@ struct CreateRequest {
     target: Target,
     #[serde(default)]
     client_ids: Vec<String>,
+    #[serde(default)]
+    title: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -293,13 +330,28 @@ async fn create(State(state): State<AppState>, Json(request): Json<CreateRequest
     if let Some(track) = tracks.iter().find(|track| !valid_track_id(&track.provider_track_id)) {
         return Err(ApiError::bad_request(format!("'{}' is not a track ID", track.provider_track_id)));
     }
-    let downloads = &state.downloads;
+    let title = request.title.map(|title| title.trim().chars().take(200).collect::<String>()).filter(|title| !title.is_empty());
+    let jobs = queue_jobs(&state.downloads, Arc::new(tracks), request.quality, request.target, &request.client_ids, title)?;
+    Ok(Json(CreateResponse { jobs }))
+}
+
+/// Starts one job for the server, or one for each device.
+fn queue_jobs(
+    downloads: &Downloads,
+    tracks: Arc<Vec<TrackRef>>,
+    quality: Quality,
+    target: Target,
+    client_ids: &[String],
+    title: Option<String>,
+) -> Result<Vec<JobStatus>, ApiError> {
     let new_status = |target, client_id: Option<String>, target_name: String| JobStatus {
         id: downloads.next_job.fetch_add(1, Ordering::Relaxed),
         target,
         client_id,
         target_name,
-        quality: request.quality,
+        title: title.clone(),
+        tracks: tracks.clone(),
+        quality,
         total: tracks.len(),
         done: 0,
         failed: 0,
@@ -309,23 +361,23 @@ async fn create(State(state): State<AppState>, Json(request): Json<CreateRequest
         created_at: now_seconds(),
     };
     let mut created = Vec::new();
-    match request.target {
+    match target {
         Target::Server => {
             downloads.store()?;
             let status = new_status("server", None, "Server".into());
             downloads
                 .server_jobs
-                .send(ServerJob { id: status.id, tracks, quality: request.quality })
+                .send(ServerJob { id: status.id, tracks: tracks.clone(), quality })
                 .map_err(|_| ApiError::service_unavailable("The server isn't taking downloads right now"))?;
             downloads.add_job(status.clone());
             created.push(status);
         }
         Target::Clients => {
-            if request.client_ids.is_empty() {
+            if client_ids.is_empty() {
                 return Err(ApiError::bad_request("Choose at least one device"));
             }
             let online = downloads.online_clients().into_iter().collect::<HashMap<_, _>>();
-            let missing = request.client_ids.iter().filter(|id| !online.contains_key(*id)).count();
+            let missing = client_ids.iter().filter(|id| !online.contains_key(*id)).count();
             if missing > 0 {
                 return Err(ApiError::service_unavailable(if missing == 1 {
                     "A device you chose has closed AMBRA".to_owned()
@@ -334,10 +386,10 @@ async fn create(State(state): State<AppState>, Json(request): Json<CreateRequest
                 }));
             }
             let mut clients = lock(&downloads.clients);
-            for client_id in &request.client_ids {
+            for client_id in client_ids {
                 let Some(agent) = clients.get_mut(client_id) else { continue };
                 let status = new_status("client", Some(client_id.clone()), agent.name.clone());
-                agent.queue.push_back(ClientJob { id: status.id, tracks: tracks.clone(), quality: request.quality });
+                agent.queue.push_back(ClientJob { id: status.id, tracks: tracks.clone(), quality });
                 agent.work.notify_one();
                 created.push(status);
             }
@@ -347,7 +399,24 @@ async fn create(State(state): State<AppState>, Json(request): Json<CreateRequest
             }
         }
     }
-    Ok(Json(CreateResponse { jobs: created }))
+    Ok(created)
+}
+
+/// Stops a job, or clears a finished one from the list. Songs it already saved stay.
+async fn forget(State(state): State<AppState>, Path(job_id): Path<u64>) -> StatusCode {
+    state.downloads.forget_job(job_id);
+    StatusCode::NO_CONTENT
+}
+
+/// Runs a finished job again. Songs it already saved are skipped, so this fetches what failed.
+async fn retry(State(state): State<AppState>, Path(job_id): Path<u64>) -> Result<Json<CreateResponse>, ApiError> {
+    let job = lock(&state.downloads.jobs).iter().find(|job| job.id == job_id && job.finished).cloned();
+    let job = job.ok_or_else(|| ApiError::not_found("That download is no longer listed".into()))?;
+    let target = if job.client_id.is_some() { Target::Clients } else { Target::Server };
+    let client_ids = job.client_id.into_iter().collect::<Vec<_>>();
+    let jobs = queue_jobs(&state.downloads, job.tracks, job.quality, target, &client_ids, job.title)?;
+    state.downloads.forget_job(job_id);
+    Ok(Json(CreateResponse { jobs }))
 }
 
 #[derive(Deserialize)]
@@ -452,6 +521,9 @@ async fn progress(
 ) -> StatusCode {
     if !speaks_for(&caller, &client_id) {
         return StatusCode::FORBIDDEN;
+    }
+    if state.downloads.is_stopped(report.job_id) {
+        return StatusCode::GONE;
     }
     state.downloads.update_job(report.job_id, |status| {
         if status.client_id.as_deref() == Some(client_id.as_str()) {
@@ -755,9 +827,35 @@ fn transfer_error(error: reqwest::Error) -> String {
     }
 }
 
-/// Streams `url` into `writer`.
-async fn fetch_into(client: &reqwest::Client, url: &str, writer: &mut impl Write) -> Result<(), String> {
-    save_body(client.get(url).send().await.map_err(transfer_error)?.error_for_status().map_err(transfer_error)?, writer).await
+/// Asks for `url`; the audio is the answer's body.
+async fn request_audio(client: &reqwest::Client, url: &str) -> Result<reqwest::Response, String> {
+    let mut attempt = 1;
+    let response = loop {
+        match client.get(url).send().await {
+            // Nothing was received yet, so asking again is safe. A VPN or filter changing over breaks a few in a row.
+            Err(error) if attempt < 4 && (error.is_connect() || error.is_request() && !error.is_timeout()) => {
+                tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
+                attempt += 1;
+            }
+            answer => break answer.map_err(transfer_error)?,
+        }
+    };
+    response.error_for_status().map_err(transfer_error)
+}
+
+/// Saves `url` encrypted as `file`, and returns its size.
+async fn fetch_file(client: &reqwest::Client, url: &str, store: &Store, file: &str) -> Result<u64, String> {
+    let mut attempt = 1;
+    loop {
+        let response = request_audio(client, url).await?;
+        let mut pending = store.begin(file).map_err(text)?;
+        match save_body(response, pending.writer()).await {
+            Ok(()) => return store.finish(pending).map_err(text),
+            // The connection broke partway through, so what was saved is no use: start over.
+            Err(_) if attempt < 3 => attempt += 1,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 async fn save_body(response: reqwest::Response, writer: &mut impl Write) -> Result<(), String> {
@@ -783,9 +881,8 @@ async fn produce(
         Location::Url { url } => {
             let container = container_for_mime(&source.mime_type, "flac");
             let file = format!("{stem}.{container}");
-            let mut pending = store.begin(&file).map_err(text)?;
-            fetch_into(&state.download_http_client, &url, pending.writer()).await?;
-            (file, container, store.finish(pending).map_err(text)?)
+            let size = fetch_file(&state.download_http_client, &url, store, &file).await?;
+            (file, container, size)
         }
         Location::Stream => {
             let client = state.plugins.client(track.provider).await.map_err(text)?;
@@ -901,6 +998,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_connection_that_breaks_is_made_again() {
+        // Answers with something that isn't TLS, as a filter in between does.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/song", listener.local_addr().unwrap());
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = connections.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                counted.fetch_add(1, Ordering::Relaxed);
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            }
+        });
+        let error = request_audio(&http_client().unwrap(), &url).await.unwrap_err();
+        assert!(error.contains("client error (Connect)"), "{error}");
+        assert_eq!(connections.load(Ordering::Relaxed), 4);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_song_cut_off_partway_is_fetched_again() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/song", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for body in std::iter::once("first").chain(std::iter::repeat("firstlast!")) {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                // Closing with part of the request unread would reset the connection.
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let answer = format!("HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\n{body}");
+                socket.write_all(answer.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+                let _ = socket.read(&mut [0]).await;
+            }
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("songs"), &directory.path().join("key")).unwrap();
+        assert_eq!(fetch_file(&http_client().unwrap(), &url, &store, "song.flac").await.unwrap(), 10);
+        let mut saved = Vec::new();
+        io::Read::read_to_end(&mut store.open_file("song.flac").unwrap(), &mut saved).unwrap();
+        assert_eq!(saved, b"firstlast!");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn full_audio_downloads_outlive_the_api_timeout_but_stalled_reads_fail() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/audio", listener.local_addr().unwrap());
@@ -931,12 +1076,12 @@ mod tests {
         assert!(error.to_string().starts_with("error decoding response body"));
 
         let mut audio = Vec::new();
-        fetch_into(&http_client().unwrap(), &url, &mut audio).await.unwrap();
+        save_body(request_audio(&http_client().unwrap(), &url).await.unwrap(), &mut audio).await.unwrap();
         assert_eq!(audio, b"firstlast!");
 
         let stalled = crate::http_client::builder().read_timeout(Duration::from_millis(500)).build().unwrap();
         let mut partial = Vec::new();
-        let error = fetch_into(&stalled, &url, &mut partial).await.unwrap_err();
+        let error = save_body(request_audio(&stalled, &url).await.unwrap(), &mut partial).await.unwrap_err();
         assert_eq!(error, "Audio download timed out while waiting for data");
         assert_eq!(partial, b"first");
         server.abort();
@@ -1005,6 +1150,42 @@ mod tests {
         let (status, _) = send(&app, request("POST", "/api/downloads/remove", Some(serde_json::json!({ "ids": ["tidal:2"] })))).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         assert!(state.downloads.server_entry("tidal:2").is_none());
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn a_download_can_be_stopped_or_tried_again() {
+        let directory = std::env::temp_dir().join(format!("ambra-downloads-stop-{}-{}", std::process::id(), now_seconds()));
+        let state = super::super::discover::tests::state(&directory);
+        let app = routes().layer(Extension(crate::access::Caller::default())).with_state(state.clone());
+        send(&app, request("GET", "/api/downloads/clients/laptop/jobs?name=Laptop&ack=", None)).await;
+        let create = serde_json::json!({ "tracks": [{ "provider": "tidal", "providerTrackId": "1" }], "target": "clients", "clientIds": ["laptop"], "title": " Blue Train " });
+        let (_, body) = send(&app, request("POST", "/api/downloads", Some(create.clone()))).await;
+        let job = json(&body)["jobs"][0].clone();
+        assert_eq!(job["title"], "Blue Train");
+        assert!(job.get("tracks").is_none());
+
+        // A finished job runs again under a new ID, in place of the old one.
+        let report = |id: &serde_json::Value, finished: bool| serde_json::json!({ "jobId": id, "done": 0, "failed": 1, "finished": finished });
+        let retry = format!("/api/downloads/jobs/{}/retry", job["id"]);
+        assert_eq!(send(&app, request("POST", &retry, None)).await.0, StatusCode::NOT_FOUND);
+        send(&app, request("POST", "/api/downloads/clients/laptop/progress", Some(report(&job["id"], true)))).await;
+        let (status, body) = send(&app, request("POST", &retry, None)).await;
+        assert_eq!(status, StatusCode::OK);
+        let again = json(&body)["jobs"][0].clone();
+        assert_eq!(again["title"], "Blue Train");
+        let (_, body) = send(&app, request("GET", "/api/downloads", None)).await;
+        assert_eq!(json(&body)["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(json(&body)["jobs"][0]["id"], again["id"]);
+
+        // Stopping takes it from the device's work, and tells a device already at it.
+        assert_eq!(send(&app, request("POST", &format!("/api/downloads/jobs/{}/forget", again["id"]), None)).await.0, StatusCode::NO_CONTENT);
+        let (_, body) = send(&app, request("GET", &format!("/api/downloads/clients/laptop/jobs?ack={}", job["id"]), None)).await;
+        assert_eq!(json(&body), serde_json::json!([]));
+        let progress = "/api/downloads/clients/laptop/progress";
+        assert_eq!(send(&app, request("POST", progress, Some(report(&again["id"], false)))).await.0, StatusCode::GONE);
+        // One the server merely doesn't know, as after a restart, carries on.
+        assert_eq!(send(&app, request("POST", progress, Some(report(&serde_json::json!(7), false)))).await.0, StatusCode::NO_CONTENT);
         let _ = fs::remove_dir_all(directory);
     }
 

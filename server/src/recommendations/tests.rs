@@ -1,6 +1,6 @@
 use super::{
     database::{Database, normalize},
-    mixes::plan,
+    mixes::{plan, suggested},
     ranking::{rank, rotation},
     taste::{DAY_MS, Taste},
 };
@@ -134,7 +134,7 @@ fn missing_and_wrong_schema_fail_without_creating_database() {
 }
 
 fn build(db: &Database, entries: Value) -> Taste {
-    Taste::build(db, &json!({"entries":entries}), 1000 * DAY_MS).unwrap()
+    Taste::build(db, &json!({"entries":entries}), &[], 1000 * DAY_MS).unwrap()
 }
 fn ranked(db: &Database, taste: &Taste, day: u64) -> Vec<i64> {
     rank(db, taste, &taste.genres, None, day, 24)
@@ -254,7 +254,7 @@ fn a_play_left_before_its_half_is_a_skip() {
         song("New jazz", &[DAY_MS, DAY_MS + 300_000, DAY_MS + 600_000]),
         song("Favorite", &[DAY_MS + 10_000, DAY_MS + 310_000, DAY_MS + 610_000]),
     ]});
-    let taste = Taste::build(&fixture(), &history, 2 * DAY_MS).unwrap();
+    let taste = Taste::build(&fixture(), &history, &[], 2 * DAY_MS).unwrap();
     assert_eq!(taste.artists.keys().copied().collect::<Vec<_>>(), [1]);
     assert!(taste.heard.contains(&5), "tried, so never offered as new");
 }
@@ -263,7 +263,7 @@ fn a_play_left_before_its_half_is_a_skip() {
 fn a_new_artist_is_in_one_mix_only() {
     let db = fixture();
     let history = json!({"entries":[entry("Favorite",9,1), entry("Other favorite",8,1), entry("New broad",7,1)]});
-    let taste = Taste::build(&db, &history, 1000 * DAY_MS).unwrap();
+    let taste = Taste::build(&db, &history, &[], 1000 * DAY_MS).unwrap();
     let mut met = BTreeSet::new();
     for plan in plan(&db, &taste, 1).unwrap() {
         for artist in plan.new_artists {
@@ -271,4 +271,31 @@ fn a_new_artist_is_in_one_mix_only() {
         }
     }
     assert!(!met.is_empty());
+}
+
+#[test]
+fn a_like_outweighs_a_few_plays_and_needs_none() {
+    let db = fixture();
+    let history = json!({"entries":[entry("Favorite", 10, 0), entry("Other favorite", 1, 0)]});
+    let track = |name: &str| entry(name, 1, 0)["track"].clone();
+    let taste = Taste::build(&db, &history, &[track("Other favorite"), track("New broad")], 1000 * DAY_MS).unwrap();
+    // Played once, and never played: liking either is enough, and beats ten plays.
+    assert!(taste.artists[&4] > taste.artists[&1]);
+    assert!(taste.artists[&3] > taste.artists[&1]);
+    assert_eq!(taste.songs.len(), 3, "a liked song that was played is still one song");
+}
+
+#[test]
+fn a_playlists_suggestions_follow_its_songs_and_never_repeat_an_artist() {
+    let db = fixture();
+    let songs = [entry("Favorite", 1, 0)["track"].clone(), entry("New broad", 1, 0)["track"].clone()];
+    let taste = Taste::of_songs(&db, &songs).unwrap();
+    let ids = |page| suggested(&db, &taste, 1000, page).unwrap().iter().map(|artist| artist.id).collect::<Vec<_>>();
+    let first = ids(0);
+    assert_eq!(first, ids(0), "the same all day");
+    assert!(first.contains(&1) && first.contains(&3), "its own artists are among them");
+    assert!(first.iter().any(|id| *id != 1 && *id != 3), "and new ones");
+    assert!(!first.contains(&5), "nothing from a genre it hasn't");
+    assert!(ids(1).iter().all(|id| !first.contains(id)));
+    assert!(suggested(&db, &Taste::of_songs(&db, &[]).unwrap(), 1000, 0).unwrap().is_empty());
 }

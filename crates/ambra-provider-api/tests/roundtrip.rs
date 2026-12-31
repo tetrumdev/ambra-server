@@ -110,6 +110,19 @@ async fn calls_carry_arguments_answers_and_typed_errors() {
     assert_eq!(served.client.playlists().await.unwrap_err().code, ErrorCode::Unsupported);
 }
 
+/// On Windows each of these wants the plugin's one free pipe instance at the same moment.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_made_at_once_all_get_through() {
+    let served = served().await;
+    for _ in 0..5 {
+        let client = Client::new(&served.address, TOKEN).unwrap();
+        let calls = (0..64).map(|_| { let client = client.clone(); tokio::spawn(async move { client.account(false).await }) });
+        for call in futures_util::future::join_all(calls).await {
+            assert!(call.unwrap().unwrap().signed_in);
+        }
+    }
+}
+
 #[tokio::test]
 async fn only_the_server_that_started_a_plugin_may_call_it() {
     let served = served().await;

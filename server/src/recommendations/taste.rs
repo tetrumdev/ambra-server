@@ -8,6 +8,10 @@ pub const DAY_MS: u64 = 86_400_000;
 const RECENCY_DAYS: f64 = 45.0;
 const OLD_PLAY_WEIGHT: f64 = 0.35;
 const MAX_PROFILE_GENRES: usize = 16;
+/// A like says as much as this many full plays today, on top of what was heard.
+const LIKED_PLAYS: f64 = 20.0;
+/// Stands in for the length of a liked song that has none.
+const USUAL_SECONDS: f64 = 200.0;
 
 /// A song that was returned to, and how much of the listener's time it holds.
 pub struct Song {
@@ -16,8 +20,8 @@ pub struct Song {
     pub weight: f64,
 }
 
-/// What the listener mainly plays, from listening history alone. Playlists say nothing about
-/// what is actually heard, so they are never read here.
+/// What the listener mainly plays, from listening history and the songs they like. Other playlists
+/// say nothing about what is actually heard, so they shape only their own suggestions (`of_songs`).
 #[derive(Default)]
 pub struct Taste {
     pub genres: BTreeMap<i64, f64>,
@@ -117,12 +121,42 @@ fn plays(entry: &Value) -> u64 {
 }
 
 impl Taste {
-    pub fn build(db: &Database, history: &Value, now: u64) -> rusqlite::Result<Self> {
-        let mut taste = Self::default();
-        let mut fallback_genres = BTreeMap::<i64, f64>::new();
+    pub fn build(db: &Database, history: &Value, liked: &[Value], now: u64) -> rusqlite::Result<Self> {
         let starts = starts(history);
+        let mut likes = liked
+            .iter()
+            .filter_map(|track| Some((track["globalId"].as_str()?, track)))
+            .collect::<BTreeMap<_, _>>();
+        let liking = |track: &Value| {
+            let length = track["durationSeconds"].as_f64().filter(|length| *length > 0.0);
+            LIKED_PLAYS * length.unwrap_or(USUAL_SECONDS)
+        };
+        let mut songs = Vec::new();
         for entry in history["entries"].as_array().into_iter().flatten() {
             let track = &entry["track"];
+            let (weight, plays) = listened(entry, &starts, now);
+            let liked = track["globalId"].as_str().and_then(|id| likes.remove(id)).is_some();
+            songs.push((track, match (liked, plays) {
+                (true, _) => weight + liking(track),
+                // Played once and never again is not a taste.
+                (false, ..2) => 0.0,
+                (false, _) => weight,
+            }));
+        }
+        songs.extend(likes.into_values().map(|track| (track, liking(track))));
+        Self::weigh(db, songs)
+    }
+
+    /// The taste a playlist shows: each of its songs counts the same.
+    pub fn of_songs(db: &Database, songs: &[Value]) -> rusqlite::Result<Self> {
+        Self::weigh(db, songs.iter().map(|track| (track, 1.0)))
+    }
+
+    /// A song without weight shapes nothing, but its artists count as heard.
+    fn weigh<'a>(db: &Database, songs: impl IntoIterator<Item = (&'a Value, f64)>) -> rusqlite::Result<Self> {
+        let mut taste = Self::default();
+        let mut fallback_genres = BTreeMap::<i64, f64>::new();
+        for (track, weight) in songs {
             let credits = artists(track);
             let mut identified = Vec::new();
             for &(name, identity, mbid) in &credits {
@@ -134,9 +168,7 @@ impl Taste {
                 )?);
             }
             taste.heard.extend(&identified);
-            let (weight, plays) = listened(entry, &starts, now);
-            // Played once and never again is not a taste.
-            if plays < 2 || weight <= 0.0 {
+            if weight <= 0.0 {
                 continue;
             }
             let share = weight / credits.len().max(1) as f64;

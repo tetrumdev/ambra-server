@@ -57,11 +57,17 @@ start playback on the device where play is pressed.
 
 ## Friends
 
-A friend can listen along on their own device without being paired as one of yours. Create an
-invite in the desktop app under **Settings, Devices, Friends**, or in the mobile app under
-**Settings**, your server, **Friends**. Give it a name and choose how long the friend may stay.
-The invite link works for 24 hours and lets one device in, without a code to approve. Removing a
-friend disconnects them at once.
+A friend can listen along on their own device without being paired as one of yours. Choose
+**Invite a friend** in the desktop app's volume menu or under **Settings, Devices, Friends**, or
+in the mobile app's output picker or your server's settings. The friend can then do any of these:
+
+- Scan the QR code.
+- Open the link you send them, which starts Ambra on their computer or phone.
+- Type the code of 8 letters and digits under **Join a friend**.
+
+They see whose music it is and enter their name before they join. The invite works for 24 hours
+and lets one device in, without a code to approve. You choose how long the friend may stay.
+Removing a friend disconnects them at once.
 
 A friend can:
 
@@ -77,8 +83,15 @@ To play for a friend, tick their name in the volume menu. Their device asks them
 question stands for 60 seconds. They can choose to always allow it. Moving the music between your
 own devices keeps friends listening. Songs a friend adds show who added them.
 
-An invite is a pairing link followed by `?invite=<secret>`. A client removes that part before it
-opens the link, and sends the secret as `invite` in `POST /api/pair/request`. Friends are stored
+An invite is a pairing link followed by `?invite=<code>`. A client removes that part before it
+opens the link, and sends the code as `invite` in `POST /api/pair/request`. The short
+`ambra://join/<code>` link stands for that long one. The server encrypts the long link with a key
+derived from the code and publishes it to the Nostr relays Ambra uses for remote connections, where
+a client finds it by the code (`ambra-net/src/invite.rs`). If no relay can be reached, the invite
+has no code and shows the long link instead. The apps send either one as
+`https://ambra.tetrum.dev/join#<code>`, a page that opens the `ambra://` link, because most chat
+apps only make web links tappable. Browsers don't send what follows the `#`, so the website never
+sees the invite. Friends are stored
 in `server.json` under `friends`, apart from `pairedClients`.
 
 ## Spotify Connect
@@ -144,6 +157,9 @@ holds its first sample, then the core tells all of them when the group hears whi
 the server's clock. That moment leaves room for the longest resync delay any output in the group
 needs, so no output cuts the start of a song short to keep up with the others. A pause or stop
 goes to every output at once.
+
+An output added while a song plays loads it quietly while the others play on. Once it is ready,
+the whole group starts together from where the song has got to, the newcomer included.
 
 Each output lines itself up on its own (`desktop/src-tauri/src/native_audio/sync.rs`). Outputs
 follow the server's clock through `/api/session/clock`, trusting the quickest of recent round

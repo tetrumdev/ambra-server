@@ -416,7 +416,7 @@ async fn request_pairing(
     let request_id = random_hex(16);
     let friend = match &request.invite {
         Some(secret) if request.client_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') => {
-            match network.accept_invite(secret, &request.client_id, client_key) { Ok((token, _)) => Some(token), Err(response) => return response }
+            match network.accept_invite(secret, &request.client_id, &request.client_name, client_key) { Ok((token, _)) => Some(token), Err(response) => return response }
         }
         Some(_) => return error(StatusCode::BAD_REQUEST, "This device's ID can't be used"),
         None => None,
@@ -858,17 +858,15 @@ pub fn pairing_link(network: &Network, invite: Option<&str>) -> Result<(String, 
     match payload.encode() {
         Ok(link) => {
             let link = invite.map_or_else(|| link.clone(), |secret| format!("{link}?invite={secret}"));
-            let svg = qrcode::QrCode::new(link.as_bytes())
-                .map(|code| {
-                    code.render::<qrcode::render::svg::Color>()
-                        .min_dimensions(256, 256)
-                        .build()
-                })
-                .ok();
+            let svg = qr_svg(&link);
             Ok((link, svg))
         }
         Err(error) => Err(error_response(error.to_string())),
     }
+}
+pub fn qr_svg(link: &str) -> Option<String> {
+    let code = qrcode::QrCode::new(link.as_bytes()).ok()?;
+    Some(code.render::<qrcode::render::svg::Color>().min_dimensions(256, 256).build())
 }
 fn error_response(message: String) -> Response {
     error(StatusCode::INTERNAL_SERVER_ERROR, message)

@@ -442,3 +442,28 @@ async fn synchronized_history_becomes_mixes_that_stay_put_while_listening() {
     drop(state);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[tokio::test]
+async fn suggestions_are_new_songs_that_suit_the_playlist() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = state(directory.path());
+    *state.discover.database.lock().unwrap() = Some(crate::recommendations::tests::fixture());
+    std::fs::create_dir_all(directory.path().join("local-music")).unwrap();
+    let library = [("Favorite", "own"), ("Favorite", "more"), ("New niche", "niche"), ("New niche", "liked"), ("New jazz", "jazz")]
+        .map(|(name, id)| (format!("local:{id}"), local_track(name, id)));
+    std::fs::write(directory.path().join("local-music/library.json"), serde_json::to_vec(&BTreeMap::from(library)).unwrap()).unwrap();
+    let saved = json!({"version":1,"playlists":[{"id":"liked","name":"Liked Songs","trackIds":["local:liked"]}],"tracks":[local_track("New niche", "liked")]});
+    assert_eq!(liked(&saved).len(), 1);
+    state.user_state.update("ambra.playlists.v1", move |_| Ok((Some(saved.to_string()), ()))).await.unwrap();
+
+    let ask = |songs, page| suggest(State(state.clone()), Json(SuggestRequest { songs, page }));
+    let Json(found) = ask(vec![local_track("Favorite", "own")], 0).await.unwrap();
+    let mut ids = found.songs.iter().filter_map(track_id).collect::<Vec<_>>();
+    ids.sort();
+    // Not the playlist's own song, not one saved elsewhere, nothing from another genre.
+    assert_eq!(ids, ["local:more", "local:niche"]);
+    assert!(found.more);
+    let Json(none) = ask(vec![local_track("Favorite", "own")], SUGGEST_PAGES).await.unwrap();
+    assert!(none.songs.is_empty() && !none.more);
+    assert!(ask(Vec::new(), 0).await.unwrap().songs.is_empty());
+}

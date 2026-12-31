@@ -128,6 +128,8 @@ struct Transport {
     sync: SyncPhase,
     /// Counts synced starts, so each output knows which start a command belongs to.
     sync_epoch: u64,
+    /// Since when a playing group has waited for outputs that joined it to get the song ready.
+    joining_since: Option<Instant>,
     /// The device whose listener last controlled playback, and when. A paused song plays on where
     /// it was only from that device; pressed on any other, play starts there (apps' `handoff.ts`).
     steered: Option<(String, Instant)>,
@@ -1893,6 +1895,13 @@ async fn set_outputs(core: &Core, outputs: Vec<Output>) {
     let mut named = std::collections::HashSet::new();
     let mut outputs: Vec<Output> = outputs.into_iter().filter(|output| named.insert((output.endpoint_id.clone(), output.device_id.clone()))).collect();
     let leader = (!outputs.is_empty()).then(|| outputs.remove(0));
+    // What was pressed on an output before it was chosen is older than the choice. Unknown to the
+    // core, it would look newer to that output, which would load the song and leave it paused.
+    let pressed_before = match &leader {
+        Some(leader) => core.endpoints.status(&leader.endpoint_id).await
+            .and_then(|(status, _, _, instance)| Some((instance, status["control"]["seq"].as_u64()?))),
+        None => None,
+    };
     let (stopped, was_playing) = {
         let mut transport = core.transport();
         let previous = transport.output.clone();
@@ -1902,6 +1911,7 @@ async fn set_outputs(core: &Core, outputs: Vec<Output>) {
             transport.position = transport.position_now();
             transport.position_at = Some(Instant::now());
             transport.output = leader.clone();
+            transport.control = pressed_before;
             transport.loaded = None;
             transport.orphaned = None;
             transport.queued_next = None;
@@ -1909,7 +1919,6 @@ async fn set_outputs(core: &Core, outputs: Vec<Output>) {
             // The song moves: the old output stops, and the driver loads it on the new one.
             if let Some(previous) = previous { stopped.push(previous.endpoint_id); }
         }
-        let was_synced = transport.synced();
         let mut kept = std::mem::take(&mut transport.followers);
         transport.followers = outputs.into_iter().map(|output| match kept.iter().position(|follower| follower.output == output) {
             Some(index) => kept.remove(index),
@@ -1923,12 +1932,7 @@ async fn set_outputs(core: &Core, outputs: Vec<Output>) {
         let playing: Vec<String> = transport.output.iter().map(|output| output.endpoint_id.clone())
             .chain(transport.followers.iter().map(|follower| follower.address.clone())).collect();
         stopped.retain(|address| !playing.contains(address));
-        if !transport.synced() {
-            transport.sync = SyncPhase::Idle;
-        } else if !was_synced && transport.playing && transport.loaded.is_some() && transport.sync == SyncPhase::Idle {
-            // A song playing on one output starts again on the whole group, together.
-            transport.pending_play = Some(true);
-        }
+        if !transport.synced() { transport.sync = SyncPhase::Idle; }
         (stopped, was_playing)
     };
     // An output plays for one session: any other session using it lets it go.
@@ -2446,6 +2450,20 @@ async fn step(core: &Core) -> Result<(), String> {
         return Ok(());
     }
 
+    // Playing without a start of its own, a group still waits on outputs that just joined it (or
+    // its leading output came back from out of reach). They load the song while it plays on, and
+    // then all start together: starting first would silence it for as long as they take.
+    let joining = {
+        let mut transport = core.transport();
+        let joining = synced && transport.playing && transport.sync == SyncPhase::Idle
+            && transport.pending_play.is_none() && transport.pending_seek.is_none();
+        transport.joining_since = joining.then(|| transport.joining_since.unwrap_or_else(Instant::now));
+        transport.joining_since
+    };
+    if let Some(since) = joining && (since.elapsed() >= SYNC_READY_TIMEOUT || joiners_loaded(core, &source).await) {
+        core.transport().pending_play = Some(true);
+    }
+
     let (pending_play, pending_seek, queued_next) = {
         let transport = core.transport();
         (transport.pending_play, transport.pending_seek, transport.queued_next.clone())
@@ -2730,6 +2748,18 @@ async fn leader_anchor(core: &Core, source: &str) -> Option<(f64, f64)> {
     Some((anchor["atServerMs"].as_f64()?, anchor["positionSeconds"].as_f64()?))
 }
 
+/// Whether every following output that can play now has the group's song loaded.
+async fn joiners_loaded(core: &Core, source: &str) -> bool {
+    let followers = core.transport().followers.clone();
+    for follower in followers {
+        if follower.failed_at.is_some_and(|at| at.elapsed() < FOLLOWER_RETRY) { continue; }
+        let Some((status, ..)) = core.endpoints.status(&follower.address).await else { continue };
+        if status["syncV1"] != true || status["error"].is_string() { continue; }
+        if follower.loaded.is_none() || status["currentSource"].as_str() != Some(source) || status["buffering"] == true { return false; }
+    }
+    true
+}
+
 /// Brings each following output to what the group plays: the song, prepared and held for the
 /// group's start, or joined in step when the group already plays; paused with it otherwise.
 async fn drive_followers(core: &Core, io: &mut OutputOperation<'_>, source: &str, next: &Option<String>) -> Result<(), String> {
@@ -2822,6 +2852,8 @@ async fn drive_followers(core: &Core, io: &mut OutputOperation<'_>, source: &str
                     call!("load_native_audio", load(position, true, Some(epoch)));
                 } else if seek || (status["currentTime"].as_f64().unwrap_or(position) - position).abs() > RESUME_IN_PLACE_SECONDS {
                     call!("seek_native_audio", json!({ "positionSeconds": position, "sync": sync_args(Some(epoch)) }));
+                    // Paused, a seek alone prepares nothing, and the group would wait for it.
+                    if status["isPlaying"] != true { call!("play_native_audio", json!({ "sync": sync_args(Some(epoch)) })); }
                 } else {
                     // Resumes from where it paused; the start lines that up with the rest.
                     call!("play_native_audio", json!({ "sync": sync_args(Some(epoch)) }));
@@ -3738,6 +3770,8 @@ mod driver_tests {
                             }
                             if name == "sync_native_audio" {
                                 status.as_object_mut().unwrap().remove("syncReady");
+                                status["buffering"] = json!(false);
+                                status["isPlaying"] = json!(true);
                             }
                         }
                         let _ = http.post(format!("{base}/api/endpoints/{id}/results"))
@@ -4330,6 +4364,62 @@ mod driver_tests {
         assert!(moved["positionSeconds"].as_f64().unwrap() >= 42.0);
         let sessions = h.core.sessions.upgrade().unwrap();
         assert_eq!(sessions.summaries().await[0].active_stage.as_deref(), Some(GENERAL_STAGE), "the stage's outputs no longer play");
+    }
+
+    /// A pause pressed on a phone long before the music moves to it isn't news: the phone ignores
+    /// a load decided before its own latest press, so it would load the song and stay silent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_output_chosen_while_playing_plays_even_if_it_was_last_paused_by_its_listener() {
+        let h = Harness::playing_output(false).await;
+        h.post("/api/endpoints/phone/presence", json!({
+            "name": "Phone", "instanceId": "phone-process", "status": { "syncV1": true, "control": { "seq": 3, "playing": false } },
+            "devices": [{ "id": "this-phone", "name": "This phone", "isDefault": true }], "selectedDeviceId": "this-phone",
+        })).await;
+        h.post("/api/session/command", json!({ "action": "output", "output": { "endpointId": "phone", "deviceId": "this-phone", "endpointName": "Phone", "deviceName": "This phone" } })).await;
+        // Answers without reporting again, as a phone does whose report is still on its way.
+        let load = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let commands: Vec<Value> = h.http.get(format!("{}/api/endpoints/phone/commands?wait=5", h.base)).send().await.unwrap().json().await.unwrap();
+                for command in commands {
+                    if command["command"] == "load_native_audio" { return command["args"].clone(); }
+                    h.post("/api/endpoints/phone/results", json!({ "id": command["id"], "ok": true, "value": null })).await;
+                }
+            }
+        }).await.expect("the song loads on the phone");
+        assert_eq!(load["autoplay"], true);
+        assert_eq!(load["control"], 3, "the phone would take this for older than its own pause");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_output_joining_a_playing_one_gets_the_song_ready_before_the_music_stops_for_it() {
+        let h = Harness::playing_output(false).await;
+        let phone = SyncedOutput::start(&h.base, "phone", 0);
+        h.report(json!({ "syncV1": true, "currentSource": source("a"), "currentTime": 43.0, "duration": 200.0, "isPlaying": true, "buffering": false, "ended": false })).await;
+        eventually!("the phone", h.core.endpoints.online("phone").await);
+        let desk = json!({ "endpointId": "desk", "deviceId": "spk", "endpointName": "Desk", "deviceName": "Speakers" });
+        h.post("/api/session/command", json!({ "action": "outputs", "outputs": [desk, { "endpointId": "phone", "deviceId": "spk", "endpointName": "phone", "deviceName": "Speakers" }] })).await;
+        eventually!("the group's start on the output playing", commands(&h, "play_native_audio").iter().any(|args| args["sync"]["epoch"].is_u64()));
+        let load = &phone.commands("load_native_audio")[0];
+        assert_eq!((&load["autoplay"], &load["sync"]), (&json!(false), &Value::Null), "it loads while the other still plays");
+        eventually!("the phone's start", !phone.commands("sync_native_audio").is_empty());
+        assert_eq!(phone.commands("load_native_audio").len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_group_left_without_a_start_while_it_plays_is_started_again() {
+        let h = Harness::playing_output(false).await;
+        let phone = SyncedOutput::start(&h.base, "phone", 0);
+        h.report(json!({ "syncV1": true, "currentSource": source("a"), "currentTime": 43.0, "duration": 200.0, "isPlaying": true, "buffering": false, "ended": false })).await;
+        eventually!("the phone", h.core.endpoints.online("phone").await);
+        let desk = json!({ "endpointId": "desk", "deviceId": "spk", "endpointName": "Desk", "deviceName": "Speakers" });
+        h.post("/api/session/command", json!({ "action": "outputs", "outputs": [desk, { "endpointId": "phone", "deviceId": "spk", "endpointName": "phone", "deviceName": "Speakers" }] })).await;
+        // The leading output never says it's ready here, so the start waits out its limit.
+        eventually!("the group", matches!(h.core.transport().sync, SyncPhase::Running { .. }));
+        let starts = phone.commands("sync_native_audio").len();
+        // As when the leading output drops off the network and comes back still playing.
+        h.core.transport().sync = SyncPhase::Idle;
+        h.core.changed();
+        eventually!("another start", phone.commands("sync_native_audio").len() > starts);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -1,6 +1,7 @@
 //! Friends: people let in for a while, to listen along on their own devices.
 //!
-//! An invite link lets one device in without approving a code. That device gets a token like a
+//! An invite lets one device in without approving it, by its link, its QR code or the short code
+//! both are made of (`ambra_net::invite`). That device gets a token like a
 //! paired one, but only the few requests listed here: it follows one session, adds to its queue,
 //! and plays it on its own outputs. It never sees the owner's outputs, library or history, and
 //! only streams the songs that session is playing, while it plays them.
@@ -29,6 +30,7 @@ use std::sync::Arc;
 const INVITE_LASTS_MS: u64 = 24 * 3_600_000;
 const MAX_INVITES: usize = 32;
 const MAX_HOURS: u64 = 24 * 365;
+const MAX_NAME: usize = 40;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -63,9 +65,16 @@ impl Friend {
 #[serde(rename_all = "camelCase")]
 pub struct Invite {
     id: String,
-    /// Who it's for: what their device is called here.
+    /// Who it's for: what their device is called here. Empty to use the name they join with.
+    #[serde(default)]
     name: String,
     secret_sha256: String,
+    /// The secret itself, short enough to type, so the invite can be shown again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    /// Whether the code can be looked up on the relays. Only the full link works until then.
+    #[serde(default)]
+    published: bool,
     /// How long they may stay once in; until removed, if none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hours: Option<u64>,
@@ -143,7 +152,7 @@ impl Network {
     }
 
     /// Lets a device in with an invite's secret, and uses the invite up.
-    pub fn accept_invite(&self, secret: &str, client_id: &str, key: Option<ambra_net::PublicKey>) -> Result<(String, Friend), Response> {
+    pub fn accept_invite(&self, secret: &str, client_id: &str, client_name: &str, key: Option<ambra_net::PublicKey>) -> Result<(String, Friend), Response> {
         let hash = token_hash(secret);
         let token = {
             use base64::Engine;
@@ -162,8 +171,9 @@ impl Network {
             let client = |name: String| PairedClient { id: client_id.to_owned(), name, token_sha256: token_hash(&token), paired_at_ms: now_ms(), public_key: key };
             let friend = if let Some(index) = config.friend_invites.iter().position(|invite| invite.open() && invite.secret_sha256 == hash) {
                 let invite = config.friend_invites.remove(index);
+                let name = if invite.name.is_empty() { client_name.trim().chars().take(MAX_NAME).collect() } else { invite.name };
                 Friend {
-                    client: client(invite.name),
+                    client: client(name),
                     expires_at_ms: invite.hours.map(|hours| now_ms() + hours * 3_600_000),
                     session: invite.session,
                     always: false,
@@ -219,43 +229,82 @@ async fn list(State(owner): State<Owner>) -> Response {
         })).collect::<Vec<_>>(),
         "invites": config.friend_invites.iter().filter(|invite| invite.open()).map(|invite| json!({
             "id": invite.id, "name": invite.name, "hours": invite.hours, "expiresAtMs": invite.expires_at_ms,
+            "code": invite.code,
         })).collect::<Vec<_>>(),
+        // Tells apps this server makes invites without a name, and with a code.
+        "codes": true,
     })).into_response()
 }
 
 #[derive(Deserialize)]
 struct InviteBody {
+    /// An open invite to show again, with its time changed if `hours` is there. A new one if none.
+    id: Option<String>,
+    #[serde(default)]
     name: String,
-    hours: Option<u64>,
+    /// Absent leaves a shown invite's time as it is; null is until removed.
+    #[serde(default, deserialize_with = "given")]
+    hours: Option<Option<u64>>,
     session: Option<String>,
+}
+
+fn given<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Option<u64>>, D::Error> {
+    Option::deserialize(value).map(Some)
 }
 
 async fn invite(State(owner): State<Owner>, Json(body): Json<InviteBody>) -> Response {
     let name = body.name.trim().to_owned();
-    if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
-        return error(StatusCode::BAD_REQUEST, "A friend's name is 1 to 40 characters");
+    if name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+        return error(StatusCode::BAD_REQUEST, "A friend's name is up to 40 characters");
     }
-    if body.hours.is_some_and(|hours| !(1..=MAX_HOURS).contains(&hours)) {
+    if body.hours.flatten().is_some_and(|hours| !(1..=MAX_HOURS).contains(&hours)) {
         return error(StatusCode::BAD_REQUEST, "Choose between an hour and a year");
     }
-    let secret = random_hex(16);
-    let invite = Invite {
-        id: random_hex(8), name, secret_sha256: token_hash(&secret), hours: body.hours,
-        session: body.session.unwrap_or_else(|| crate::session::MAIN_SESSION.into()), expires_at_ms: now_ms() + INVITE_LASTS_MS,
-    };
-    // Apps take the secret off the link before reading the rest, so it's an ordinary pairing link to them.
-    let (link, svg) = match crate::network::pairing_link(&owner.network, Some(&secret)) { Ok(link) => link, Err(response) => return response };
-    let id = invite.id.clone();
+    let Ok(code) = ambra_net::invite::new_code() else { return error(StatusCode::INTERNAL_SERVER_ERROR, "The invite could not be made") };
+    // Checked first, so an invite nobody could use isn't kept.
+    if let Err(response) = crate::network::pairing_link(&owner.network, None) { return response; }
+    let mut shown = None;
     let saved = owner.network.update(|config| {
         config.friend_invites.retain(Invite::open);
+        if let Some(id) = &body.id {
+            let invite = config.friend_invites.iter_mut().find(|invite| &invite.id == id).ok_or("This invite has been used or has run out")?;
+            if let Some(hours) = body.hours { invite.hours = hours; }
+            shown = Some(invite.clone());
+            return Ok(());
+        }
         if config.friend_invites.len() >= MAX_INVITES { return Err("Remove an unused invite first".into()); }
-        config.friend_invites.push(invite);
+        let invite = Invite {
+            id: random_hex(8), name, secret_sha256: token_hash(&code), code: Some(code), published: false, hours: body.hours.flatten(),
+            session: body.session.unwrap_or_else(|| crate::session::MAIN_SESSION.into()), expires_at_ms: now_ms() + INVITE_LASTS_MS,
+        };
+        config.friend_invites.push(invite.clone());
+        shown = Some(invite);
         Ok(())
     });
-    match saved {
-        Ok(_) => Json(json!({ "id": id, "payload": link, "svg": svg })).into_response(),
-        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    if let Err(message) = saved { return error(StatusCode::BAD_REQUEST, message); }
+    let Some(Invite { id, code: Some(code), mut published, hours, expires_at_ms, .. }) = shown else {
+        return error(StatusCode::BAD_REQUEST, "This invite can't be shown again. Make a new one.");
+    };
+    // Apps take the secret off the link before reading the rest, so it's an ordinary pairing link to them.
+    let (full, full_svg) = match crate::network::pairing_link(&owner.network, Some(&code)) { Ok(link) => link, Err(response) => return response };
+    if !published {
+        let lasts = std::time::Duration::from_millis(expires_at_ms.saturating_sub(now_ms()));
+        match ambra_net::invite::publish(&code, &full, lasts).await {
+            Ok(()) => {
+                published = true;
+                let _ = owner.network.update(|config| {
+                    for invite in config.friend_invites.iter_mut().filter(|invite| invite.id == id) { invite.published = true; }
+                    Ok(())
+                });
+            }
+            // The full link still works: it says where the server is by itself.
+            Err(reason) => eprintln!("Could not publish an invite's code: {reason}"),
+        }
     }
+    let short = ambra_net::invite::link(&code);
+    let (payload, svg) = if published { (short.clone(), crate::network::qr_svg(&short)) } else { (full, full_svg) };
+    let code = published.then(|| short.rsplit('/').next().map(str::to_owned)).flatten();
+    Json(json!({ "id": id, "payload": payload, "svg": svg, "code": code, "hours": hours, "expiresAtMs": expires_at_ms })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -304,7 +353,7 @@ mod tests {
             assert!(!get(path), "{path}");
         }
         for path in ["/api/state", "/api/sessions", "/api/sessions/main/stages", "/api/local/friends/invite", "/api/auth/tidal/start",
-            "/api/library/tracks", "/api/endpoints/desk/command", "/api/providers/tidal/tracks/1/stream"] {
+            "/api/library/tracks", "/api/recommendations/playlist", "/api/endpoints/desk/command", "/api/providers/tidal/tracks/1/stream"] {
             assert!(!post(path), "{path}");
         }
     }
@@ -325,24 +374,26 @@ mod tests {
         let key = ambra_net::Identity::generate().unwrap().public_key();
         let other = ambra_net::Identity::generate().unwrap().public_key();
         network.config.write().unwrap().paired_clients.push(PairedClient { id: "desk".into(), name: "Desk".into(), token_sha256: String::new(), paired_at_ms: 0, public_key: None });
-        let offer = |secret: &str, hours| network.config.write().unwrap().friend_invites.push(Invite {
-            id: "i".into(), name: "Sam".into(), secret_sha256: token_hash(secret), hours, session: "main".into(), expires_at_ms: now_ms() + 1000,
+        let offer = |secret: &str, hours: Option<u64>| network.config.write().unwrap().friend_invites.push(Invite {
+            id: "i".into(), name: if hours.is_some() { "Sam".into() } else { String::new() }, secret_sha256: token_hash(secret), code: None, published: false, hours, session: "main".into(), expires_at_ms: now_ms() + 1000,
         });
         assert!(!network.admit_remote()(&key));
         offer("one", Some(1));
         assert!(network.admit_remote()(&key), "the link works from outside the network");
-        assert!(network.accept_invite("wrong", "sam", Some(key)).is_err());
-        assert!(network.accept_invite("one", "desk", Some(key)).is_err(), "never as one of the owner's own devices");
-        let (token, friend) = network.accept_invite("one", "sam", Some(key)).unwrap();
+        assert!(network.accept_invite("wrong", "sam", "Sam\'s iPhone", Some(key)).is_err());
+        assert!(network.accept_invite("one", "desk", "Sam\'s iPhone", Some(key)).is_err(), "never as one of the owner's own devices");
+        let (token, friend) = network.accept_invite("one", "sam", "Sam\'s iPhone", Some(key)).unwrap();
         assert_eq!(friend.client.name, "Sam");
         assert!(network.friend_for_token(&token, Some(key)).is_some());
         assert!(network.friend_for_token(&token, Some(other)).is_none());
         assert!(network.paired_client_id(&token, Some(key)).is_none(), "a friend is never a paired device");
-        assert!(network.accept_invite("one", "eve", Some(other)).is_err(), "an invite works once");
-        let (again, _) = network.accept_invite("one", "sam", Some(key)).unwrap();
+        assert!(network.accept_invite("one", "eve", "Sam\'s iPhone", Some(other)).is_err(), "an invite works once");
+        let (again, _) = network.accept_invite("one", "sam", "Sam\'s iPhone", Some(key)).unwrap();
         assert!(network.friend_for_token(&token, Some(key)).is_none() && network.friend_for_token(&again, Some(key)).is_some());
         offer("two", None);
-        assert!(network.accept_invite("two", "sam", Some(other)).is_err(), "another device can't take a friend's place");
+        assert!(network.accept_invite("two", "sam", "Sam\'s iPhone", Some(other)).is_err(), "another device can't take a friend's place");
+        let third = ambra_net::Identity::generate().unwrap().public_key();
+        assert_eq!(network.accept_invite("two", "ana", " Ana ", Some(third)).unwrap().1.client.name, "Ana", "an invite for nobody in particular takes their own name");
         network.config.write().unwrap().friends[0].expires_at_ms = Some(now_ms() - 1);
         assert!(network.friend_for_token(&again, Some(key)).is_none(), "time is up");
         assert!(!network.is_paired_key(&key));
